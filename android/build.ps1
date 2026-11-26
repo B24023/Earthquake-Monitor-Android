@@ -71,7 +71,16 @@ try {
     try {
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
             $apk, (Join-Path $work 'classes.dex'), 'classes.dex')
-        $webFiles = 'index.html', 'assets/monitor.css', 'assets/monitor.js', 'assets/land.json'
+        $manifestXml = [xml]([IO.File]::ReadAllText($manifest))
+        $versionName = $manifestXml.DocumentElement.GetAttribute('versionName', 'http://schemas.android.com/apk/res/android')
+        $version = [Net.WebUtility]::HtmlEncode($versionName)
+        $index = [IO.File]::ReadAllText((Join-Path $project 'index.html'))
+        $footer = '<p style="font-size: .7rem">v{0}</p>' -f $version
+        $androidIndex = Join-Path $work 'index.html'
+        if (-not $index.Contains('</footer>')) { throw 'The monitor page has no footer.' }
+        [IO.File]::WriteAllText($androidIndex, $index.Replace('</footer>', "$footer</footer>"), [Text.UTF8Encoding]::new($false))
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($apk, $androidIndex, 'assets/index.html')
+        $webFiles = 'assets/monitor.css', 'assets/monitor.js', 'assets/land.json'
         foreach ($file in $webFiles) {
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $apk, (Join-Path $project $file), "assets/$file")

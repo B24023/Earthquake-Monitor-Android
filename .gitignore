@@ -16,9 +16,25 @@ __pycache__/
 .env.*
 !.env.example
 /.vscode/
-/.idea/
 .DS_Store
 Thumbs.db
+
+# Android Studio and Android build artifacts
+.idea/
+*.iml
+.gradle/
+local.properties
+*.apk
+*.aab
+*.apks
+*.idsig
+
+# Android signing files
+*.jks
+*.keystore
+keystore.properties
+key.properties
+
 
 # Local station list from the earlier image-based monitor
 /stations.json

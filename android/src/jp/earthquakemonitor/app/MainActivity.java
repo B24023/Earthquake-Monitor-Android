@@ -1,0 +1,168 @@
+package jp.earthquakemonitor.app;
+
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.util.Log;
+import android.view.WindowInsets;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.Toast;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+
+public final class MainActivity extends Activity {
+    private static final String HOST = "appassets.androidplatform.net";
+    private static final String HOME = "https://" + HOST + "/";
+    private static final String API = "/api/earthquakes";
+    private static final int BACKGROUND = Color.rgb(240, 244, 242);
+
+    private final QuakeFeed feed = new QuakeFeed();
+    private FrameLayout content;
+    private WebView webView;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        content = new FrameLayout(this);
+        content.setBackgroundColor(BACKGROUND);
+        if (Build.VERSION.SDK_INT >= 30) {
+            if (Build.VERSION.SDK_INT < 35) {
+                getWindow().setDecorFitsSystemWindows(false);
+            }
+            content.setOnApplyWindowInsetsListener((view, windowInsets) -> {
+                int types = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                        | WindowInsets.Type.ime();
+                android.graphics.Insets padding = windowInsets.getInsets(types);
+                view.setPadding(padding.left, padding.top, padding.right, padding.bottom);
+                return WindowInsets.CONSUMED;
+            });
+        }
+
+        webView = new WebView(this);
+        webView.setBackgroundColor(BACKGROUND);
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        webView.setWebViewClient(new MonitorClient());
+
+        content.addView(webView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(content);
+        webView.loadUrl(HOME);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        webView.onResume();
+        webView.resumeTimers();
+    }
+
+    @Override
+    protected void onPause() {
+        webView.pauseTimers();
+        webView.onPause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        content.removeView(webView);
+        webView.destroy();
+        super.onDestroy();
+    }
+
+    private final class MonitorClient extends WebViewClient {
+        @Override
+        public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+            Uri uri = request.getUrl();
+            if (isAppOrigin(uri)) {
+                return !"/".equals(uri.getPath());
+            }
+
+            String host = uri.getHost();
+            if (request.isForMainFrame() && request.hasGesture() && "https".equals(uri.getScheme())
+                    && ("www.jma.go.jp".equals(host) || "www.naturalearthdata.com".equals(host))) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                } catch (ActivityNotFoundException error) {
+                    Toast.makeText(MainActivity.this, "ブラウザを起動できません。", Toast.LENGTH_SHORT).show();
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            Uri uri = request.getUrl();
+            if (!isAppOrigin(uri) || !"GET".equals(request.getMethod())) {
+                return response(403, "Forbidden", "");
+            }
+
+            String path = uri.getPath() == null ? "" : uri.getPath();
+            switch (path) {
+                case "/":
+                    return asset("index.html", "text/html");
+                case "/assets/monitor.css":
+                    return asset("assets/monitor.css", "text/css");
+                case "/assets/monitor.js":
+                    return asset("assets/monitor.js", "text/javascript");
+                case "/assets/land.json":
+                    return asset("assets/land.json", "application/json");
+                default:
+                    if (path.equals(API) || path.startsWith(API + "/")) {
+                        return api(path);
+                    }
+                    return response(404, "Not Found", "");
+            }
+        }
+    }
+
+    private static boolean isAppOrigin(Uri uri) {
+        return "https".equals(uri.getScheme()) && HOST.equals(uri.getEncodedAuthority());
+    }
+
+    private WebResourceResponse asset(String path, String mimeType) {
+        try {
+            return new WebResourceResponse(mimeType, "UTF-8", getAssets().open(path));
+        } catch (IOException error) {
+            Log.e("QuakeMonitor", "Unable to open asset " + path, error);
+            return response(500, "Internal Server Error", "");
+        }
+    }
+
+    private WebResourceResponse api(String path) {
+        boolean catalog = path.equals(API);
+        try {
+            JSONObject data = catalog ? feed.catalog() : feed.detail(path.substring(API.length() + 1));
+            return data == null ? response(404, "Not Found", "{}") : response(200, "OK", data.toString());
+        } catch (IOException | JSONException error) {
+            Log.w("QuakeMonitor", "JMA feed unavailable", error);
+            return catalog ? response(503, "Service Unavailable", "{}") : response(502, "Bad Gateway", "{}");
+        }
+    }
+
+    private static WebResourceResponse response(int status, String reason, String body) {
+        return new WebResourceResponse("application/json", "UTF-8", status, reason,
+                Collections.singletonMap("Cache-Control", "no-store"),
+                new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8)));
+    }
+}

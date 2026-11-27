@@ -1,6 +1,5 @@
 package jp.earthquakemonitor.app;
 
-import android.os.SystemClock;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -39,7 +38,6 @@ final class QuakeFeed {
     private Map<String, JSONObject> events = new LinkedHashMap<>();
     private final Map<String, JSONObject> details = new HashMap<>();
     private String checkedAt;
-    private long nextCheck;
     private boolean stale;
 
     synchronized JSONObject catalog() throws IOException, JSONException {
@@ -58,7 +56,6 @@ final class QuakeFeed {
         JSONObject event;
         String revision;
         synchronized (this) {
-            refreshCatalog();
             event = events.get(eventId);
             if (event == null) {
                 return null;
@@ -81,21 +78,18 @@ final class QuakeFeed {
     }
 
     private void refreshCatalog() throws IOException, JSONException {
-        if (SystemClock.elapsedRealtime() >= nextCheck) {
-            try {
-                events = catalogEntries(new JSONArray(read("list.json")));
-                Set<String> revisions = new HashSet<>();
-                for (JSONObject event : events.values()) {
-                    revisions.add(event.getString("revision"));
-                }
-                details.keySet().retainAll(revisions);
-                checkedAt = Instant.now().toString();
-                stale = false;
-            } catch (IOException | JSONException error) {
-                stale = true;
-                Log.w("QuakeMonitor", "Unable to refresh the JMA catalog", error);
+        try {
+            events = catalogEntries(new JSONArray(read("list.json")));
+            Set<String> revisions = new HashSet<>();
+            for (JSONObject event : events.values()) {
+                revisions.add(event.getString("revision"));
             }
-            nextCheck = SystemClock.elapsedRealtime() + (stale ? 30_000 : 60_000);
+            details.keySet().retainAll(revisions);
+            checkedAt = Instant.now().toString();
+            stale = false;
+        } catch (IOException | JSONException error) {
+            stale = true;
+            Log.w("QuakeMonitor", "Unable to refresh the JMA catalog", error);
         }
         if (checkedAt == null) {
             throw new IOException("No JMA catalog is available");
@@ -108,6 +102,9 @@ final class QuakeFeed {
         connection.setReadTimeout(6_000);
         connection.setInstanceFollowRedirects(false);
         connection.setUseCaches(false);
+        if ("list.json".equals(filename)) {
+            connection.setRequestProperty("Cache-Control", "no-cache");
+        }
         try {
             int status = connection.getResponseCode();
             if (status != HttpURLConnection.HTTP_OK) {

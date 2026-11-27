@@ -74,6 +74,7 @@ public final class MainActivity extends Activity {
         super.onResume();
         webView.onResume();
         webView.resumeTimers();
+        webView.evaluateJavascript("window.dispatchEvent(new Event('quake-monitor-resume'));", null);
     }
 
     @Override

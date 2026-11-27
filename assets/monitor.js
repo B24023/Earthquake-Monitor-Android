@@ -7,9 +7,13 @@ const intensityColors = new Map([
     ["5-", "#ad480c"], ["5+", "#b43220"], ["6-", "#a52a53"], ["6+", "#80316a"], ["7", "#5c327d"]
 ]);
 const intensityOrder = [...intensityColors.keys()];
-const japaneseTime = new Intl.DateTimeFormat("ja-JP", {
+// Allow time for the feed request within the 30-second update target.
+const CATALOG_POLL_MS = 25_000;
+const timeOptions = {
     timeZone: "Asia/Tokyo", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23"
-});
+};
+const japaneseTime = new Intl.DateTimeFormat("ja-JP", timeOptions);
+const japaneseTimeWithSeconds = new Intl.DateTimeFormat("ja-JP", { ...timeOptions, second: "2-digit" });
 
 let land = [];
 let mapFailed = false;
@@ -20,6 +24,9 @@ let view = nationalView;
 let markers = [];
 let followsLatest = true;
 let detailRequest = 0;
+let detailLoading = false;
+let catalogLoading = false;
+let catalogTimer;
 
 function intensityText(value) {
     return value?.replace("-", "弱").replace("+", "強") || "—";
@@ -30,9 +37,9 @@ function setIntensity(element, value) {
     element.textContent = intensityText(value);
 }
 
-function formatTime(value) {
+function formatTime(value, formatter = japaneseTime) {
     const stamp = Date.parse(value);
-    return Number.isFinite(stamp) ? japaneseTime.format(stamp) : "—";
+    return Number.isFinite(stamp) ? formatter.format(stamp) : "—";
 }
 
 function updateTime(element, value) {
@@ -220,11 +227,13 @@ function renderSummary(event) {
 }
 
 async function selectEvent(event) {
+    if (detailLoading && event.revision === currentEvent?.revision) return;
     if (event.id !== currentEvent?.id) {
         view = nationalView;
         find("search").value = "";
     }
     const request = ++detailRequest;
+    detailLoading = true;
     currentEvent = event;
     currentDetails = null;
     syncSelection();
@@ -245,16 +254,20 @@ async function selectEvent(event) {
     } catch {
         if (request !== detailRequest) return;
         find("observation-note").textContent = "観測震度を取得できません。次回の更新時に再取得します。";
+    } finally {
+        if (request === detailRequest) detailLoading = false;
     }
 }
 
 async function refresh() {
+    if (catalogLoading) return;
+    catalogLoading = true;
     try {
         const data = await json("/api/earthquakes");
         const status = find("feed-status");
         status.dataset.state = data.stale ? "stale" : "ready";
         status.textContent = data.stale ? "一覧の更新が停止しています" : "地震情報を取得済み";
-        find("last-checked").textContent = `最終取得 ${formatTime(data.checkedAt)} JST`;
+        find("last-checked").textContent = `最終取得 ${formatTime(data.checkedAt, japaneseTimeWithSeconds)} JST`;
         const newCatalog = data.events;
         if (JSON.stringify(newCatalog.map(item => item.revision)) !== JSON.stringify(catalog.map(item => item.revision))) {
             catalog = newCatalog;
@@ -262,6 +275,7 @@ async function refresh() {
         }
         if (!catalog.length) {
             ++detailRequest;
+            detailLoading = false;
             currentEvent = null;
             currentDetails = null;
             view = nationalView;
@@ -276,15 +290,22 @@ async function refresh() {
         const selected = followsLatest ? catalog[0] : catalog.find(event => event.id === currentEvent?.id);
         if (!selected) followsLatest = true;
         const target = selected || catalog[0];
-        if (target.revision !== currentEvent?.revision || !currentDetails) await selectEvent(target);
+        if (target.revision !== currentEvent?.revision || !currentDetails) selectEvent(target);
     } catch {
         const status = find("feed-status");
         status.dataset.state = "stale";
         status.textContent = catalog.length ? "一覧の更新が停止しています" : "地震情報を取得できません";
         find("empty-events").textContent = "取得できませんでした。自動で再接続します。";
     } finally {
-        window.setTimeout(refresh, 60_000);
+        catalogLoading = false;
     }
+}
+
+function restartCatalogPolling() {
+    window.clearInterval(catalogTimer);
+    if (document.hidden) return;
+    refresh();
+    catalogTimer = window.setInterval(refresh, CATALOG_POLL_MS);
 }
 
 for (const intensity of intensityOrder) {
@@ -339,4 +360,7 @@ json("/assets/land.json").then(data => {
     mapFailed = true;
     find("map-note").textContent = mapNote();
 });
-refresh();
+document.addEventListener("visibilitychange", restartCatalogPolling);
+window.addEventListener("quake-monitor-resume", restartCatalogPolling);
+window.addEventListener("online", restartCatalogPolling);
+restartCatalogPolling();

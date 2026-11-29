@@ -45,25 +45,46 @@ $project = Split-Path -Parent $PSScriptRoot
 $buildDir = Join-Path $PSScriptRoot 'build'
 $work = Join-Path $buildDir ([Guid]::NewGuid().ToString('N'))
 $classes = Join-Path $work 'classes'
+$generated = Join-Path $work 'generated'
+$dependencyDir = Join-Path $buildDir 'dependencies'
+
+function Get-VerifiedJar([string]$Artifact, [string]$Sha256) {
+    $name = Split-Path -Leaf $Artifact
+    $cached = Join-Path $dependencyDir $name
+    if (-not (Test-Path -LiteralPath $cached)) {
+        $download = Join-Path $work $name
+        Invoke-WebRequest -UseBasicParsing -Uri "https://repo.maven.apache.org/maven2/$Artifact" -OutFile $download -TimeoutSec 30
+        if ((Get-FileHash -LiteralPath $download).Hash -ne $Sha256) { throw "Unexpected checksum for $name" }
+        Copy-Item -LiteralPath $download -Destination $cached
+    }
+    if ((Get-FileHash -LiteralPath $cached).Hash -ne $Sha256) { throw "Unexpected checksum for $name" }
+    return $cached
+}
 
 try {
     [void][IO.Directory]::CreateDirectory($classes)
+    [void][IO.Directory]::CreateDirectory($generated)
+    [void][IO.Directory]::CreateDirectory($dependencyDir)
+    $websocket = Get-VerifiedJar 'org/java-websocket/Java-WebSocket/1.6.0/Java-WebSocket-1.6.0.jar' 'EAE29213E4F16515639C28957200F011B3967FFFCADA1962CF0255D24919C22F'
+    $slf4j = Get-VerifiedJar 'org/slf4j/slf4j-api/2.0.13/slf4j-api-2.0.13.jar' 'E7C2A48E8515BA1F49FA637D57B4E2F590B3F5BD97407AC699C3AA5EFB1204A9'
+    $dependencies = @($websocket, $slf4j)
     $resources = Join-Path $work 'resources.zip'
     $unsigned = Join-Path $work 'unsigned.apk'
     $aligned = Join-Path $work 'aligned.apk'
     $signed = Join-Path $work 'signed.apk'
     $manifest = Join-Path $PSScriptRoot 'AndroidManifest.xml'
     Invoke-BuildTool $aapt2 @('compile', '--dir', (Join-Path $PSScriptRoot 'res'), '-o', $resources)
-    Invoke-BuildTool $aapt2 @('link', '-I', $androidJar, '--manifest', $manifest,
+    Invoke-BuildTool $aapt2 @('link', '-I', $androidJar, '--manifest', $manifest, '--java', $generated,
         '-o', $unsigned, $resources)
 
-    $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Recurse -Filter '*.java' -File |
+    $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src'), $generated -Recurse -Filter '*.java' -File |
         Select-Object -ExpandProperty FullName)
-    Invoke-BuildTool $javac (@('--release', '11', '-encoding', 'UTF-8', '-classpath', $androidJar, '-d', $classes) + $sources)
+    $classpath = (@($androidJar) + $dependencies) -join [IO.Path]::PathSeparator
+    Invoke-BuildTool $javac (@('--release', '11', '-encoding', 'UTF-8', '-classpath', $classpath, '-d', $classes) + $sources)
     $classFiles = @(Get-ChildItem -LiteralPath $classes -Recurse -Filter '*.class' -File |
         Select-Object -ExpandProperty FullName)
     Invoke-BuildTool $java (@('-cp', $d8, 'com.android.tools.r8.D8', '--lib', $androidJar,
-        '--min-api', '26', '--output', $work) + $classFiles)
+        '--min-api', '26', '--output', $work) + $classFiles + $dependencies)
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -75,7 +96,7 @@ try {
         $versionName = $manifestXml.DocumentElement.GetAttribute('versionName', 'http://schemas.android.com/apk/res/android')
         $version = [Net.WebUtility]::HtmlEncode($versionName)
         $index = [IO.File]::ReadAllText((Join-Path $project 'index.html'))
-        $footer = '<p style="font-size: .7rem">v{0}</p>' -f $version
+        $footer = '<p style="font-size: .7rem">v{0} <span class="divider">·</span> <a href="/settings/notifications">通知設定</a></p>' -f $version
         $androidIndex = Join-Path $work 'index.html'
         if (-not $index.Contains('</footer>')) { throw 'The monitor page has no footer.' }
         [IO.File]::WriteAllText($androidIndex, $index.Replace('</footer>', "$footer</footer>"), [Text.UTF8Encoding]::new($false))
@@ -84,6 +105,21 @@ try {
         foreach ($file in $webFiles) {
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $apk, (Join-Path $project $file), "assets/$file")
+        }
+
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $apk, (Join-Path $PSScriptRoot 'licenses\Java-WebSocket.txt'), 'assets/licenses/Java-WebSocket.txt')
+        $library = [IO.Compression.ZipFile]::OpenRead($slf4j)
+        try {
+            $sourceNotice = $library.GetEntry('META-INF/LICENSE.txt').Open()
+            $apkNotice = $apk.CreateEntry('assets/licenses/SLF4J.txt').Open()
+            try { $sourceNotice.CopyTo($apkNotice) }
+            finally {
+                $apkNotice.Dispose()
+                $sourceNotice.Dispose()
+            }
+        } finally {
+            $library.Dispose()
         }
     } finally {
         $apk.Dispose()

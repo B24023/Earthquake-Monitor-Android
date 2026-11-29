@@ -8,9 +8,17 @@ Android 版は Web 版の `index.html` と `assets/` を使って同じ画面を
 
 緊急地震速報（警報）は、アプリ画面で P2P地震情報の WebSocket から受信して補助表示します。起動時と再接続時は直近の履歴を確認します。警報の対象地域・発表時刻、取消、観測最大震度への切り替え、気象庁の一覧への掲載時または10分経過時の自動終了は、Web 版と共通です。[P2P地震情報 API 仕様](https://www.p2pquake.net/develop/json_api_v2/)
 
+## バックグラウンド受信とデモ
+
+アプリ最下部の「通知設定」から「バックグラウンド受信を開始」を選び、Android の通知を許可します。「地震速報を監視中」が表示されている間、アプリをタスク一覧から閉じたあとも P2P地震情報の警報を受信し、通知欄に補助通知を表示します。接続が切れると「地震速報の接続待ち」に変わり、自動で再接続します。
+
+監視を終えるには、常駐通知の「監視を停止」を押します。Android の強制停止でも監視が止まります。受信は通信環境と端末の省電力設定に左右されます。
+
+「通知設定」の「デモ通知を表示」から、通知欄で表示テストを確認できます。デモは通知音を鳴らさず、「デモ」と明記します。
+
 ## Windows で再ビルド
 
-Android SDK Platform 36 以降、Android SDK Build-Tools 36.0.0 以降、JDK 17 以降を用意し、プロジェクトのルートで実行します。Android Studio の標準インストール先も自動で探します。
+Android SDK Platform 36 以降、Android SDK Build-Tools 36.0.0 以降、JDK 17 以降を用意し、プロジェクトのルートで実行します。Android Studio の標準インストール先も自動で探します。初回のビルドでは Maven Central から WebSocket の依存ライブラリを取得します。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\android\build.ps1

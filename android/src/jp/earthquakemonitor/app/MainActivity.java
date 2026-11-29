@@ -1,12 +1,17 @@
 package jp.earthquakemonitor.app;
 
+import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.WindowInsets;
 import android.webkit.WebResourceRequest;
@@ -30,11 +35,14 @@ public final class MainActivity extends Activity {
     private static final String HOME = "https://" + HOST + "/";
     private static final String API = "/api/earthquakes";
     private static final String P2P_HOST = "api.p2pquake.net";
+    private static final String NOTIFICATION_SETTINGS = "/settings/notifications";
+    private static final int NOTIFICATION_PERMISSION = 41;
     private static final int BACKGROUND = Color.rgb(240, 244, 242);
 
     private final QuakeFeed feed = new QuakeFeed();
     private FrameLayout content;
     private WebView webView;
+    private Runnable pendingNotificationAction;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -73,6 +81,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        WarningMonitoringService.setScreenVisible(true);
         webView.onResume();
         webView.resumeTimers();
         webView.evaluateJavascript("window.dispatchEvent(new Event('quake-monitor-resume'));", null);
@@ -80,6 +89,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        WarningMonitoringService.setScreenVisible(false);
         webView.pauseTimers();
         webView.onPause();
         super.onPause();
@@ -92,11 +102,78 @@ public final class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    private void showNotificationSettings() {
+        boolean running = WarningMonitoringService.isRunning();
+        String[] actions = {
+            running ? "バックグラウンド受信を停止" : "バックグラウンド受信を開始",
+            "デモ通知を表示",
+            "Android の通知設定"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("地震速報の通知")
+                .setItems(actions, (dialog, position) -> {
+                    if (position == 0 && running) {
+                        WarningMonitoringService.stop(this);
+                    } else if (position == 0) {
+                        withNotificationPermission(this::startWarningMonitor);
+                    } else if (position == 1) {
+                        withNotificationPermission(() -> EarthquakeNotifications.showDemo(this));
+                    } else {
+                        openSystemNotificationSettings();
+                    }
+                })
+                .setNegativeButton("閉じる", null)
+                .show();
+    }
+
+    private void startWarningMonitor() {
+        if (!EarthquakeNotifications.canMonitor(this)) {
+            Toast.makeText(this, "監視状態と緊急地震速報の通知を許可してください。", Toast.LENGTH_LONG).show();
+            openSystemNotificationSettings();
+            return;
+        }
+        WarningMonitoringService.start(this);
+    }
+
+    private void withNotificationPermission(Runnable action) {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            pendingNotificationAction = action;
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
+        } else if (!getSystemService(NotificationManager.class).areNotificationsEnabled()) {
+            openSystemNotificationSettings();
+        } else {
+            action.run();
+        }
+    }
+
+    private void openSystemNotificationSettings() {
+        startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode != NOTIFICATION_PERMISSION) return;
+        Runnable action = pendingNotificationAction;
+        pendingNotificationAction = null;
+        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+            if (action != null) action.run();
+        } else {
+            Toast.makeText(this, "通知を受け取るには Android の設定で通知を許可してください。", Toast.LENGTH_LONG).show();
+        }
+    }
+
     private final class MonitorClient extends WebViewClient {
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
             if (isAppOrigin(uri)) {
+                if (request.isForMainFrame() && request.hasGesture() && NOTIFICATION_SETTINGS.equals(uri.getPath())) {
+                    showNotificationSettings();
+                    return true;
+                }
                 return !"/".equals(uri.getPath());
             }
 

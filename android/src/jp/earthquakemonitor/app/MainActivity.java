@@ -11,6 +11,8 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.WindowInsets;
@@ -37,12 +39,17 @@ public final class MainActivity extends Activity {
     private static final String P2P_HOST = "api.p2pquake.net";
     private static final String NOTIFICATION_SETTINGS = "/settings/notifications";
     private static final int NOTIFICATION_PERMISSION = 41;
+    private static final String INTRO_SEEN = "notification_intro_seen";
     private static final int BACKGROUND = Color.rgb(240, 244, 242);
 
     private final QuakeFeed feed = new QuakeFeed();
+    private final Handler updateHandler = new Handler(Looper.getMainLooper());
+    private final Runnable updatePoll = this::checkForUpdates;
     private FrameLayout content;
     private WebView webView;
     private Runnable pendingNotificationAction;
+    private AlertDialog welcomeDialog;
+    private boolean resumed;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -82,13 +89,23 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         WarningMonitoringService.setScreenVisible(true);
+        resumed = true;
+        AppUpdates.setForeground(true);
         webView.onResume();
         webView.resumeTimers();
         webView.evaluateJavascript("window.dispatchEvent(new Event('quake-monitor-resume'));", null);
+        if (introSeen()) {
+            resumeUpdateChecks();
+        } else {
+            showWelcome();
+        }
     }
 
     @Override
     protected void onPause() {
+        resumed = false;
+        AppUpdates.setForeground(false);
+        updateHandler.removeCallbacks(updatePoll);
         WarningMonitoringService.setScreenVisible(false);
         webView.pauseTimers();
         webView.onPause();
@@ -102,11 +119,83 @@ public final class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    private boolean introSeen() {
+        return getPreferences(MODE_PRIVATE).getBoolean(INTRO_SEEN, false);
+    }
+
+    private void showWelcome() {
+        if (welcomeDialog != null) return;
+        welcomeDialog = new AlertDialog.Builder(this)
+                .setTitle("地震観測モニタへようこそ")
+                .setMessage("気象庁が発表した地震情報と観測震度を地図で確認できます。\n\n"
+                        + "通知を許可すると、新しい APK の案内を受け取れます。"
+                        + "アプリを閉じた後も地震速報を受け取る場合は、画面下部の「通知設定」から監視を開始してください。")
+                .setPositiveButton("通知を許可", (dialog, button) -> finishWelcome(true))
+                .setNegativeButton("後で", (dialog, button) -> finishWelcome(false))
+                .setCancelable(false)
+                .create();
+        welcomeDialog.setOnDismissListener(dialog -> {
+            welcomeDialog = null;
+            resumeUpdateChecks();
+        });
+        welcomeDialog.show();
+    }
+
+    private void finishWelcome(boolean allow) {
+        getPreferences(MODE_PRIVATE).edit().putBoolean(INTRO_SEEN, true).apply();
+        if (allow) enableUpdateNotices();
+    }
+
+    private void enableUpdateNotices() {
+        withNotificationPermission(() -> AppUpdates.setBackgroundNotices(this, true));
+    }
+
+    private boolean canCheckForUpdates() {
+        return resumed && introSeen() && welcomeDialog == null && pendingNotificationAction == null
+                && !isFinishing() && !isDestroyed();
+    }
+
+    private void resumeUpdateChecks() {
+        updateHandler.removeCallbacks(updatePoll);
+        if (canCheckForUpdates()) {
+            UpdateCheckService.syncSchedule(this);
+            checkForUpdates();
+        }
+    }
+
+    private void checkForUpdates() {
+        if (!canCheckForUpdates()) return;
+        AppUpdates.check(this, this::offerUpdate);
+        updateHandler.postDelayed(updatePoll, AppUpdates.CHECK_INTERVAL_MS);
+    }
+
+    private void offerUpdate(ReleaseUpdate update) {
+        if (!AppUpdates.needsOffer(this, update)) return;
+        if (!canCheckForUpdates()) {
+            AppUpdates.notifyInBackground(this, update);
+            return;
+        }
+
+        // Keep the map visible while the user is reading a warning or an app dialog.
+        webView.evaluateJavascript("document.querySelector('#recent-earthquake[open]') === null", clear -> {
+            if (!canCheckForUpdates()) {
+                AppUpdates.notifyInBackground(this, update);
+            } else if ("true".equals(clear) && hasWindowFocus()) {
+                AppUpdates.openDownload(this, update);
+            } else {
+                updateHandler.removeCallbacks(updatePoll);
+                updateHandler.postDelayed(updatePoll, 15_000);
+            }
+        });
+    }
+
     private void showNotificationSettings() {
         boolean running = WarningMonitoringService.isRunning();
+        boolean updateNotices = AppUpdates.backgroundNoticesEnabled(this);
         String[] actions = {
             running ? "バックグラウンド受信を停止" : "バックグラウンド受信を開始",
             "デモ通知を表示",
+            updateNotices ? "アップデート通知をオフにする" : "アップデート通知を有効にする",
             "Android の通知設定"
         };
         new AlertDialog.Builder(this)
@@ -118,6 +207,10 @@ public final class MainActivity extends Activity {
                         withNotificationPermission(this::startWarningMonitor);
                     } else if (position == 1) {
                         withNotificationPermission(() -> EarthquakeNotifications.showDemo(this));
+                    } else if (position == 2 && updateNotices) {
+                        AppUpdates.setBackgroundNotices(this, false);
+                    } else if (position == 2) {
+                        enableUpdateNotices();
                     } else {
                         openSystemNotificationSettings();
                     }
@@ -163,6 +256,7 @@ public final class MainActivity extends Activity {
         } else {
             Toast.makeText(this, "通知を受け取るには Android の設定で通知を許可してください。", Toast.LENGTH_LONG).show();
         }
+        resumeUpdateChecks();
     }
 
     private final class MonitorClient extends WebViewClient {

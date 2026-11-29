@@ -26,6 +26,7 @@ let followsLatest = true;
 let detailRequest = 0;
 let detailLoading = false;
 let catalogLoading = false;
+let catalogChecked = false;
 let catalogTimer;
 
 function intensityText(value) {
@@ -260,10 +261,15 @@ async function selectEvent(event) {
 }
 
 async function refresh() {
-    if (catalogLoading) return;
+    if (catalogLoading || document.hidden) return;
+    window.clearTimeout(catalogTimer);
     catalogLoading = true;
+    let refreshAt = performance.now() + CATALOG_POLL_MS;
     try {
         const data = await json("/api/earthquakes");
+        if (Number.isFinite(data.refreshAfterMs) && data.refreshAfterMs >= 0) {
+            refreshAt = Math.min(refreshAt, performance.now() + data.refreshAfterMs + 1);
+        }
         const status = find("feed-status");
         status.dataset.state = data.stale ? "stale" : "ready";
         status.textContent = data.stale ? "一覧の更新が停止しています" : "地震情報を取得済み";
@@ -298,14 +304,17 @@ async function refresh() {
         find("empty-events").textContent = "取得できませんでした。自動で再接続します。";
     } finally {
         catalogLoading = false;
+        catalogChecked = true;
+        window.dispatchEvent(new Event("earthquake-catalog-checked"));
+        if (!document.hidden) {
+            catalogTimer = window.setTimeout(refresh, Math.max(250, refreshAt - performance.now()));
+        }
     }
 }
 
 function restartCatalogPolling() {
-    window.clearInterval(catalogTimer);
-    if (document.hidden) return;
-    refresh();
-    catalogTimer = window.setInterval(refresh, CATALOG_POLL_MS);
+    window.clearTimeout(catalogTimer);
+    if (!document.hidden) void refresh();
 }
 
 for (const intensity of intensityOrder) {

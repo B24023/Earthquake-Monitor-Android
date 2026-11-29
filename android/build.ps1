@@ -80,7 +80,7 @@ try {
         if (-not $index.Contains('</footer>')) { throw 'The monitor page has no footer.' }
         [IO.File]::WriteAllText($androidIndex, $index.Replace('</footer>', "$footer</footer>"), [Text.UTF8Encoding]::new($false))
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($apk, $androidIndex, 'assets/index.html')
-        $webFiles = 'assets/monitor.css', 'assets/monitor.js', 'assets/land.json'
+        $webFiles = 'assets/monitor.css', 'assets/monitor.js', 'assets/realtime.js', 'assets/land.json'
         foreach ($file in $webFiles) {
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $apk, (Join-Path $project $file), "assets/$file")

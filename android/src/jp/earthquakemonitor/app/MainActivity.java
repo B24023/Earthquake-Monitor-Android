@@ -29,6 +29,7 @@ public final class MainActivity extends Activity {
     private static final String HOST = "appassets.androidplatform.net";
     private static final String HOME = "https://" + HOST + "/";
     private static final String API = "/api/earthquakes";
+    private static final String P2P_HOST = "api.p2pquake.net";
     private static final int BACKGROUND = Color.rgb(240, 244, 242);
 
     private final QuakeFeed feed = new QuakeFeed();
@@ -101,7 +102,8 @@ public final class MainActivity extends Activity {
 
             String host = uri.getHost();
             if (request.isForMainFrame() && request.hasGesture() && "https".equals(uri.getScheme())
-                    && ("www.jma.go.jp".equals(host) || "www.naturalearthdata.com".equals(host))) {
+                    && ("www.jma.go.jp".equals(host) || "www.naturalearthdata.com".equals(host)
+                        || "www.p2pquake.net".equals(host))) {
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, uri));
                 } catch (ActivityNotFoundException error) {
@@ -114,8 +116,11 @@ public final class MainActivity extends Activity {
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
-            if (!isAppOrigin(uri) || !"GET".equals(request.getMethod())) {
+            if (!"GET".equals(request.getMethod())) {
                 return response(403, "Forbidden", "");
+            }
+            if (!isAppOrigin(uri)) {
+                return !request.isForMainFrame() && isP2pEndpoint(uri) ? null : response(403, "Forbidden", "");
             }
 
             String path = uri.getPath() == null ? "" : uri.getPath();
@@ -126,6 +131,8 @@ public final class MainActivity extends Activity {
                     return asset("assets/monitor.css", "text/css");
                 case "/assets/monitor.js":
                     return asset("assets/monitor.js", "text/javascript");
+                case "/assets/realtime.js":
+                    return asset("assets/realtime.js", "text/javascript");
                 case "/assets/land.json":
                     return asset("assets/land.json", "application/json");
                 default:
@@ -139,6 +146,12 @@ public final class MainActivity extends Activity {
 
     private static boolean isAppOrigin(Uri uri) {
         return "https".equals(uri.getScheme()) && HOST.equals(uri.getEncodedAuthority());
+    }
+
+    private static boolean isP2pEndpoint(Uri uri) {
+        return P2P_HOST.equals(uri.getEncodedAuthority())
+                && (("https".equals(uri.getScheme()) && "/v2/history".equals(uri.getPath()))
+                    || ("wss".equals(uri.getScheme()) && "/v2/ws".equals(uri.getPath())));
     }
 
     private WebResourceResponse asset(String path, String mimeType) {

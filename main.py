@@ -117,7 +117,12 @@ class QuakeFeed:
                 self.next_check = started_at + LIST_REFRESH_SECONDS
             if self.checked_at is None:
                 raise HTTPException(503, "気象庁の地震情報を取得できません。")
-            return {"events": self.events, "checkedAt": self.checked_at, "stale": self.stale}
+            return {
+                "events": self.events,
+                "checkedAt": self.checked_at,
+                "stale": self.stale,
+                "refreshAfterMs": max(0, int((self.next_check - monotonic()) * 1000)),
+            }
 
     async def detail(self, event):
         revision = event["revision"]
@@ -138,7 +143,7 @@ async def lifespan(app: FastAPI):
         yield
 
 
-app = FastAPI(title="地震観測モニタ", lifespan=lifespan)
+app = FastAPI(title="地震観測モニタ", version="0.4.0", lifespan=lifespan)
 app.mount("/assets", StaticFiles(directory=ROOT / "assets"), name="assets")
 
 

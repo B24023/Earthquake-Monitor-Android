@@ -22,7 +22,7 @@ final class EarthquakeNotifications {
     static void createChannels(Context context) {
         NotificationManager notifications = context.getSystemService(NotificationManager.class);
         notifications.createNotificationChannel(new NotificationChannel(
-                MONITOR_CHANNEL, "地震速報の監視状態", NotificationManager.IMPORTANCE_LOW));
+                MONITOR_CHANNEL, "地震速報・津波の監視状態", NotificationManager.IMPORTANCE_LOW));
         notifications.createNotificationChannel(new NotificationChannel(
                 WARNING_CHANNEL, "緊急地震速報の補助通知", NotificationManager.IMPORTANCE_HIGH));
         notifications.createNotificationChannel(new NotificationChannel(
@@ -34,7 +34,8 @@ final class EarthquakeNotifications {
         NotificationManager notifications = context.getSystemService(NotificationManager.class);
         return notifications.areNotificationsEnabled()
                 && notifications.getNotificationChannel(MONITOR_CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE
-                && notifications.getNotificationChannel(WARNING_CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE;
+                && (notifications.getNotificationChannel(WARNING_CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE
+                    || (TsunamiAlerts.get(context).region() != null && TsunamiAlerts.get(context).notificationsEnabled()));
     }
 
     static Notification monitor(Context context, boolean connected) {

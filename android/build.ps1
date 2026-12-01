@@ -96,12 +96,15 @@ try {
         $versionName = $manifestXml.DocumentElement.GetAttribute('versionName', 'http://schemas.android.com/apk/res/android')
         $version = [Net.WebUtility]::HtmlEncode($versionName)
         $index = [IO.File]::ReadAllText((Join-Path $project 'index.html'))
-        $footer = '<p style="font-size: .7rem">v{0} <span class="divider">·</span> <a href="/settings/notifications">通知設定</a></p>' -f $version
+        $regionHelp = '<p style="font-size: .7rem">登録した地域に津波警報・注意報が出ると、警告画面を表示します。</p>'
+        $settings = '<p style="font-size: .7rem">v{0} <span class="divider">·</span> <a href="/settings/notifications">通知設定</a> <span class="divider">·</span> <a href="/settings/tsunami-region">地域登録</a></p>' -f $version
+        $footer = $regionHelp + [Environment]::NewLine + '                ' + $settings
         $androidIndex = Join-Path $work 'index.html'
-        if (-not $index.Contains('</footer>')) { throw 'The monitor page has no footer.' }
-        [IO.File]::WriteAllText($androidIndex, $index.Replace('</footer>', "$footer</footer>"), [Text.UTF8Encoding]::new($false))
+        if (-not $index.Contains('<!-- android-footer -->')) { throw 'The monitor page has no Android footer placeholder.' }
+        $page = $index.Replace('<!-- android-footer -->', $footer)
+        [IO.File]::WriteAllText($androidIndex, $page, [Text.UTF8Encoding]::new($false))
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($apk, $androidIndex, 'assets/index.html')
-        $webFiles = 'assets/monitor.css', 'assets/monitor.js', 'assets/realtime.js', 'assets/land.json'
+        $webFiles = 'assets/monitor.css', 'assets/monitor.js', 'assets/realtime.js', 'assets/tsunami.js', 'assets/tsunami-regions.json', 'assets/land.json'
         foreach ($file in $webFiles) {
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $apk, (Join-Path $project $file), "assets/$file")

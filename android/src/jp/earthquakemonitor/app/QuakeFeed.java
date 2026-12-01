@@ -26,6 +26,8 @@ import java.util.regex.Pattern;
 
 final class QuakeFeed {
     private static final String JMA_FEED = "https://www.jma.go.jp/bosai/quake/data/";
+    private static final String TSUNAMI_FEED = "https://www.jma.go.jp/bosai/tsunami/data/";
+    private static final Pattern TSUNAMI_REPORT = Pattern.compile("[0-9]{14}_[0-9]{14}_VTSE41_[0-9]+\\.json");
     private static final int EVENT_LIMIT = 24;
     private static final Set<String> INTENSITIES = new HashSet<>(Arrays.asList(
             "1", "2", "3", "4", "5-", "5+", "6-", "6+", "7"));
@@ -37,6 +39,7 @@ final class QuakeFeed {
 
     private Map<String, JSONObject> events = new LinkedHashMap<>();
     private final Map<String, JSONObject> details = new HashMap<>();
+    private JSONArray advisories = new JSONArray();
     private String checkedAt;
     private boolean stale;
 
@@ -44,6 +47,7 @@ final class QuakeFeed {
         refreshCatalog();
         return new JSONObject()
                 .put("events", new JSONArray(events.values()))
+                .put("advisories", advisories)
                 .put("checkedAt", checkedAt)
                 .put("stale", stale);
     }
@@ -77,13 +81,41 @@ final class QuakeFeed {
         return result;
     }
 
+    JSONObject advisoryFollowup(String revision) throws IOException, JSONException {
+        if (!AdvisoryReports.isFollowupFile(revision)) return null;
+        synchronized (this) {
+            if (!AdvisoryReports.hasFollowup(advisories, revision)) return null;
+            JSONObject cached = details.get(revision);
+            if (cached != null) return cached;
+        }
+        JSONObject result = AdvisoryReports.followupHeadline(new JSONObject(read(revision)));
+        synchronized (this) {
+            if (AdvisoryReports.hasFollowup(advisories, revision)) details.put(revision, result);
+        }
+        return result;
+    }
+
+    static String tsunami(String filename) throws IOException {
+        if (!"list.json".equals(filename) && !"clearweb.json".equals(filename)
+                && !TSUNAMI_REPORT.matcher(filename).matches()) return null;
+        return read(TSUNAMI_FEED, filename, true);
+    }
+
     private void refreshCatalog() throws IOException, JSONException {
         try {
-            events = catalogEntries(new JSONArray(read("list.json")));
+            JSONArray rows = new JSONArray(read("list.json"));
+            Map<String, JSONObject> nextEvents = catalogEntries(rows);
+            JSONArray nextAdvisories = AdvisoryReports.entries(rows);
             Set<String> revisions = new HashSet<>();
-            for (JSONObject event : events.values()) {
+            for (JSONObject event : nextEvents.values()) {
                 revisions.add(event.getString("revision"));
             }
+            for (int index = 0; index < nextAdvisories.length(); index++) {
+                JSONObject advisory = nextAdvisories.getJSONObject(index);
+                if (advisory.has("followupRevision")) revisions.add(advisory.getString("followupRevision"));
+            }
+            events = nextEvents;
+            advisories = nextAdvisories;
             details.keySet().retainAll(revisions);
             checkedAt = Instant.now().toString();
             stale = false;
@@ -97,12 +129,16 @@ final class QuakeFeed {
     }
 
     private static String read(String filename) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(JMA_FEED + filename).openConnection();
+        return read(JMA_FEED, filename, "list.json".equals(filename));
+    }
+
+    private static String read(String base, String filename, boolean fresh) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) new URL(base + filename).openConnection();
         connection.setConnectTimeout(4_000);
         connection.setReadTimeout(6_000);
         connection.setInstanceFollowRedirects(false);
         connection.setUseCaches(false);
-        if ("list.json".equals(filename)) {
+        if (fresh) {
             connection.setRequestProperty("Cache-Control", "no-cache");
         }
         try {

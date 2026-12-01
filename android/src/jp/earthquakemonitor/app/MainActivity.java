@@ -21,7 +21,10 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.view.View;
+import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.Toast;
 
 import org.json.JSONException;
@@ -30,14 +33,19 @@ import org.json.JSONObject;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Collections;
 
 public final class MainActivity extends Activity {
     private static final String HOST = "appassets.androidplatform.net";
     private static final String HOME = "https://" + HOST + "/";
     private static final String API = "/api/earthquakes";
+    private static final String ADVISORY_FOLLOWUP = "/api/advisory-followup/";
+    private static final String TSUNAMI = "/api/tsunami/";
     private static final String P2P_HOST = "api.p2pquake.net";
     private static final String NOTIFICATION_SETTINGS = "/settings/notifications";
+    private static final String REGION_SETTINGS = "/settings/tsunami-region";
+    private static final String JMA_TSUNAMI = "https://www.jma.go.jp/bosai/map.html?contents=tsunami";
     private static final int NOTIFICATION_PERMISSION = 41;
     private static final String INTRO_SEEN = "notification_intro_seen";
     private static final int BACKGROUND = Color.rgb(240, 244, 242);
@@ -47,8 +55,21 @@ public final class MainActivity extends Activity {
     private final Runnable updatePoll = this::checkForUpdates;
     private FrameLayout content;
     private WebView webView;
+    private LinearLayout monitor;
+    private Button tsunamiBanner;
+    private TsunamiAlerts tsunamiAlerts;
+    private TsunamiRegionDialog regionSettings;
+    private TsunamiAlertView tsunamiPanel;
+    private TsunamiBulletins.Alert drawnAlert;
+    private boolean drawnStale;
+    private TsunamiAlerts.State tsunamiState;
+    private String acknowledgedTsunami;
+    private boolean tsunamiPreview;
+    private boolean openTsunami;
     private Runnable pendingNotificationAction;
     private AlertDialog welcomeDialog;
+    private AlertDialog notificationSettings;
+    private AlertDialog previewChoices;
     private boolean resumed;
 
     @Override
@@ -79,10 +100,23 @@ public final class MainActivity extends Activity {
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         webView.setWebViewClient(new MonitorClient());
 
-        content.addView(webView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        tsunamiAlerts = TsunamiAlerts.get(this);
+        openTsunami = TsunamiAlerts.OPEN.equals(getIntent().getAction());
+        monitor = new LinearLayout(this);
+        monitor.setOrientation(LinearLayout.VERTICAL);
+        tsunamiBanner = new Button(this);
+        tsunamiBanner.setAllCaps(false);
+        tsunamiBanner.setTextSize(16);
+        tsunamiBanner.setVisibility(View.GONE);
+        tsunamiBanner.setOnClickListener(view -> {
+            openTsunami = true;
+            showTsunamiState(tsunamiAlerts.state());
+        });
+        monitor.addView(tsunamiBanner, new LinearLayout.LayoutParams(-1, -2));
+        monitor.addView(webView, new LinearLayout.LayoutParams(-1, 0, 1));
+        content.addView(monitor, new FrameLayout.LayoutParams(-1, -1));
         setContentView(content);
-        webView.loadUrl(HOME);
+        webView.loadUrl(openTsunami ? HOME + "#tsunami" : HOME);
     }
 
     @Override
@@ -91,10 +125,11 @@ public final class MainActivity extends Activity {
         WarningMonitoringService.setScreenVisible(true);
         resumed = true;
         AppUpdates.setForeground(true);
+        tsunamiAlerts.watch(this::showTsunamiState);
         webView.onResume();
         webView.resumeTimers();
         webView.evaluateJavascript("window.dispatchEvent(new Event('quake-monitor-resume'));", null);
-        if (introSeen()) {
+        if (introSeen() || tsunamiPanel != null) {
             resumeUpdateChecks();
         } else {
             showWelcome();
@@ -105,8 +140,10 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         resumed = false;
         AppUpdates.setForeground(false);
+        tsunamiAlerts.watch(null);
         updateHandler.removeCallbacks(updatePoll);
         WarningMonitoringService.setScreenVisible(false);
+        webView.evaluateJavascript("window.dispatchEvent(new Event('quake-monitor-suspend'));", null);
         webView.pauseTimers();
         webView.onPause();
         super.onPause();
@@ -114,9 +151,125 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        content.removeView(webView);
+        if (regionSettings != null && regionSettings.isShowing()) regionSettings.dismiss();
+        monitor.removeView(webView);
         webView.destroy();
         super.onDestroy();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (!TsunamiAlerts.OPEN.equals(intent.getAction())) return;
+        openTsunami = true;
+        webView.evaluateJavascript("window.location.hash = '#tsunami';", null);
+        if (resumed) showTsunamiState(tsunamiAlerts.state());
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (tsunamiPanel != null) closeTsunamiPanel();
+        else super.onBackPressed();
+    }
+
+    private void showTsunamiState(TsunamiAlerts.State state) {
+        boolean hadAlert = tsunamiState != null && tsunamiState.alert != null;
+        tsunamiState = state;
+        if (regionSettings != null && regionSettings.isShowing()) regionSettings.update(state);
+        TsunamiBulletins.Alert alert = state.alert;
+        if (alert == null) {
+            acknowledgedTsunami = null;
+            tsunamiBanner.setVisibility(View.GONE);
+            if (!tsunamiPreview) removeTsunamiPanel();
+            if (state.region == null || (state.checked && !state.stale)) openTsunami = false;
+            if (hadAlert) resumeUpdateChecks();
+            return;
+        }
+
+        tsunamiBanner.setText(alert.level.label + " · " + state.region.name + (state.stale ? "（前回取得）" : ""));
+        tsunamiBanner.setTextColor(TsunamiAlertView.ink(alert.level));
+        tsunamiBanner.setBackgroundTintList(android.content.res.ColorStateList.valueOf(TsunamiAlertView.color(alert.level)));
+        tsunamiBanner.setVisibility(View.VISIBLE);
+        boolean acknowledged = alert.key(state.region.code).equals(acknowledgedTsunami);
+        if (!acknowledged || openTsunami || (tsunamiPanel != null && !tsunamiPreview)) {
+            openTsunami = false;
+            if (tsunamiPanel != null && !tsunamiPreview && drawnAlert == alert && drawnStale == state.stale) return;
+            if (regionSettings != null && regionSettings.isShowing()) regionSettings.dismiss();
+            if (welcomeDialog != null) welcomeDialog.dismiss();
+            if (notificationSettings != null && notificationSettings.isShowing()) notificationSettings.dismiss();
+            if (previewChoices != null && previewChoices.isShowing()) previewChoices.dismiss();
+            drawTsunamiPanel(state.region.name, alert, state.stale, false);
+        }
+    }
+
+    private void drawTsunamiPanel(String region, TsunamiBulletins.Alert alert, boolean stale, boolean demo) {
+        removeTsunamiPanel();
+        tsunamiPreview = demo;
+        drawnAlert = alert;
+        drawnStale = stale;
+        tsunamiPanel = new TsunamiAlertView(this, region, alert, stale, demo, this::closeTsunamiPanel,
+                () -> openJmaPage(JMA_TSUNAMI));
+        monitor.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        content.addView(tsunamiPanel, new FrameLayout.LayoutParams(-1, -1));
+        tsunamiPanel.setFocusableInTouchMode(true);
+        tsunamiPanel.requestFocus();
+        if (!demo) tsunamiPanel.announceForAccessibility(region + " " + alert.level.label + " " + alert.level.action);
+    }
+
+    private void removeTsunamiPanel() {
+        if (tsunamiPanel == null) return;
+        content.removeView(tsunamiPanel);
+        tsunamiPanel = null;
+        tsunamiPreview = false;
+        drawnAlert = null;
+        monitor.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+    }
+
+    private void closeTsunamiPanel() {
+        if (!tsunamiPreview && tsunamiState != null && tsunamiState.alert != null) {
+            acknowledgedTsunami = tsunamiState.alert.key(tsunamiState.region.code);
+        }
+        boolean wasPreview = tsunamiPreview;
+        removeTsunamiPanel();
+        if (wasPreview) resumeUpdateChecks();
+    }
+
+    private void showRegionSettings() {
+        if (regionSettings != null && regionSettings.isShowing()) return;
+        regionSettings = new TsunamiRegionDialog(this, tsunamiAlerts, this::showTsunamiPreview,
+                () -> openJmaPage(TsunamiRegions.LOOKUP), this::showNotificationSettings);
+        regionSettings.show();
+    }
+
+    private void showTsunamiPreview() {
+        if (tsunamiAlerts.state().alert != null) {
+            openTsunami = true;
+            showTsunamiState(tsunamiAlerts.state());
+            return;
+        }
+        TsunamiBulletins.Level[] levels = TsunamiBulletins.Level.values();
+        String[] labels = {levels[0].label, levels[1].label, levels[2].label};
+        previewChoices = new AlertDialog.Builder(this).setTitle("津波警告の表示テスト")
+                .setItems(labels, (dialog, position) -> {
+                    if (tsunamiAlerts.state().alert != null) {
+                        showTsunamiState(tsunamiAlerts.state());
+                        return;
+                    }
+                    TsunamiRegions.Region region = tsunamiAlerts.region();
+                    String[] heights = {"1 m", "3 m", "巨大"};
+                    drawTsunamiPanel(region == null ? "予報区の表示例" : region.name,
+                            new TsunamiBulletins.Alert(levels[position], "preview", Instant.now(),
+                                    heights[position], "ただちに津波来襲と予測"), false, true);
+                })
+                .setNegativeButton("閉じる", null).show();
+    }
+
+    private void openJmaPage(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (ActivityNotFoundException failure) {
+            Toast.makeText(this, "ブラウザを起動できません。", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private boolean introSeen() {
@@ -129,7 +282,8 @@ public final class MainActivity extends Activity {
                 .setTitle("地震観測モニタへようこそ")
                 .setMessage("気象庁が発表した地震情報と観測震度を地図で確認できます。\n\n"
                         + "通知を許可すると、新しい APK の案内を受け取れます。"
-                        + "アプリを閉じた後も地震速報を受け取る場合は、画面下部の「通知設定」から監視を開始してください。")
+                            + "画面下部の「地域登録」で津波警報・注意報を受け取る地域を選べます。"
+                            + "アプリを閉じた後も受け取るには、画面下部の「通知設定」でバックグラウンド受信を開始してください。")
                 .setPositiveButton("通知を許可", (dialog, button) -> finishWelcome(true))
                 .setNegativeButton("後で", (dialog, button) -> finishWelcome(false))
                 .setCancelable(false)
@@ -152,6 +306,7 @@ public final class MainActivity extends Activity {
 
     private boolean canCheckForUpdates() {
         return resumed && introSeen() && welcomeDialog == null && pendingNotificationAction == null
+                && tsunamiPanel == null && (tsunamiState == null || tsunamiState.alert == null)
                 && !isFinishing() && !isDestroyed();
     }
 
@@ -170,23 +325,26 @@ public final class MainActivity extends Activity {
     }
 
     private void offerUpdate(ReleaseUpdate update) {
-        if (!AppUpdates.needsOffer(this, update)) return;
+        if (!AppUpdates.needsOffer(this, update) || tsunamiPanel != null
+                || (tsunamiState != null && tsunamiState.alert != null)) return;
         if (!canCheckForUpdates()) {
             AppUpdates.notifyInBackground(this, update);
             return;
         }
 
-        // Keep the map visible while the user is reading a warning or an app dialog.
-        webView.evaluateJavascript("document.querySelector('#recent-earthquake[open]') === null", clear -> {
-            if (!canCheckForUpdates()) {
-                AppUpdates.notifyInBackground(this, update);
-            } else if ("true".equals(clear) && hasWindowFocus()) {
-                AppUpdates.openDownload(this, update);
-            } else {
-                updateHandler.removeCallbacks(updatePoll);
-                updateHandler.postDelayed(updatePoll, 15_000);
-            }
-        });
+        // Keep the alert visible while the user is reading a warning or an app dialog.
+        webView.evaluateJavascript(
+                "document.querySelector('#recent-earthquake[open], #tsunami-page:not([hidden])[data-alert]') === null",
+                clear -> {
+                    if (!canCheckForUpdates()) {
+                        AppUpdates.notifyInBackground(this, update);
+                    } else if ("true".equals(clear) && hasWindowFocus()) {
+                        AppUpdates.openDownload(this, update);
+                    } else {
+                        updateHandler.removeCallbacks(updatePoll);
+                        updateHandler.postDelayed(updatePoll, 15_000);
+                    }
+                });
     }
 
     private void showNotificationSettings() {
@@ -198,8 +356,8 @@ public final class MainActivity extends Activity {
             updateNotices ? "アップデート通知をオフにする" : "アップデート通知を有効にする",
             "Android の通知設定"
         };
-        new AlertDialog.Builder(this)
-                .setTitle("地震速報の通知")
+        notificationSettings = new AlertDialog.Builder(this)
+                .setTitle("地震速報・津波の通知")
                 .setItems(actions, (dialog, position) -> {
                     if (position == 0 && running) {
                         WarningMonitoringService.stop(this);
@@ -221,7 +379,7 @@ public final class MainActivity extends Activity {
 
     private void startWarningMonitor() {
         if (!EarthquakeNotifications.canMonitor(this)) {
-            Toast.makeText(this, "監視状態と緊急地震速報の通知を許可してください。", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "監視状態と、地震速報または登録地域の津波通知を許可してください。", Toast.LENGTH_LONG).show();
             openSystemNotificationSettings();
             return;
         }
@@ -264,6 +422,10 @@ public final class MainActivity extends Activity {
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
             if (isAppOrigin(uri)) {
+                if (request.isForMainFrame() && request.hasGesture() && REGION_SETTINGS.equals(uri.getPath())) {
+                    showRegionSettings();
+                    return true;
+                }
                 if (request.isForMainFrame() && request.hasGesture() && NOTIFICATION_SETTINGS.equals(uri.getPath())) {
                     showNotificationSettings();
                     return true;
@@ -304,10 +466,13 @@ public final class MainActivity extends Activity {
                     return asset("assets/monitor.js", "text/javascript");
                 case "/assets/realtime.js":
                     return asset("assets/realtime.js", "text/javascript");
+                case "/assets/tsunami.js":
+                    return asset("assets/tsunami.js", "text/javascript");
                 case "/assets/land.json":
                     return asset("assets/land.json", "application/json");
                 default:
-                    if (path.equals(API) || path.startsWith(API + "/")) {
+                    if (path.equals(API) || path.startsWith(API + "/") || (uri.getEncodedQuery() == null
+                            && (path.startsWith(ADVISORY_FOLLOWUP) || path.startsWith(TSUNAMI)))) {
                         return api(path);
                     }
                     return response(404, "Not Found", "");
@@ -337,7 +502,16 @@ public final class MainActivity extends Activity {
     private WebResourceResponse api(String path) {
         boolean catalog = path.equals(API);
         try {
-            JSONObject data = catalog ? feed.catalog() : feed.detail(path.substring(API.length() + 1));
+            if (path.startsWith(TSUNAMI)) {
+                String data = QuakeFeed.tsunami(path.substring(TSUNAMI.length()));
+                return data == null ? response(404, "Not Found", "{}") : response(200, "OK", data);
+            }
+            JSONObject data;
+            if (path.startsWith(ADVISORY_FOLLOWUP)) {
+                data = feed.advisoryFollowup(path.substring(ADVISORY_FOLLOWUP.length()));
+            } else {
+                data = catalog ? feed.catalog() : feed.detail(path.substring(API.length() + 1));
+            }
             return data == null ? response(404, "Not Found", "{}") : response(200, "OK", data.toString());
         } catch (IOException | JSONException error) {
             Log.w("QuakeMonitor", "JMA feed unavailable", error);

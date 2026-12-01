@@ -8,6 +8,7 @@
     const initialRetryMs = 2_000;
     const popup = find("recent-earthquake");
     let connection;
+    let suspended = false;
     let reconnectTimer;
     let retryMs = initialRetryMs;
     let latestWarning;
@@ -166,7 +167,7 @@
     }
 
     function connect() {
-        if (connection) return;
+        if (suspended || connection) return;
         window.clearTimeout(reconnectTimer);
         const socket = new WebSocket(endpoint);
         connection = socket;
@@ -197,19 +198,29 @@
 
     window.addEventListener("earthquake-catalog-checked", updatePopup);
     function resume() {
+        if (suspended) return;
         updatePopup();
         connect();
     }
 
-    window.addEventListener("pageshow", resume);
-    window.addEventListener("quake-monitor-resume", resume);
-    window.addEventListener("online", resume);
-    window.addEventListener("pagehide", () => {
+    function disconnect() {
         window.clearTimeout(reconnectTimer);
         const socket = connection;
         connection = undefined;
         socket?.close();
+    }
+
+    window.addEventListener("pageshow", resume);
+    window.addEventListener("quake-monitor-resume", () => {
+        suspended = false;
+        resume();
     });
+    window.addEventListener("quake-monitor-suspend", () => {
+        suspended = true;
+        disconnect();
+    });
+    window.addEventListener("online", resume);
+    window.addEventListener("pagehide", disconnect);
     document.addEventListener("visibilitychange", () => {
         if (!document.hidden) resume();
     });

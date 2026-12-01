@@ -76,6 +76,7 @@ public final class WarningMonitoringService extends Service {
                 startForeground(EarthquakeNotifications.MONITOR_ID, monitor);
             }
             running = true;
+            TsunamiAlerts.get(this).setService(true);
             preferences(this).edit().putBoolean(ENABLED, true).apply();
             connect();
         }
@@ -90,6 +91,7 @@ public final class WarningMonitoringService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        TsunamiAlerts.get(this).setService(false);
         handler.removeCallbacksAndMessages(null);
         WebSocketClient closing = client;
         client = null;

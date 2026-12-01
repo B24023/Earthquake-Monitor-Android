@@ -14,6 +14,13 @@ from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parent
 JMA_FEED = "https://www.jma.go.jp/bosai/quake/data/"
+JMA_TSUNAMI_FEED = "https://www.jma.go.jp/bosai/tsunami/data/"
+TSUNAMI_REPORT = re.compile(r"[0-9]{14}_[0-9]{14}_VTSE41_[0-9]+\.json")
+ADVISORY_FOLLOWUP = re.compile(r"[0-9]{14}_[0-9]{14}_VYSE51_[0-9]+\.json")
+HOKKAIDO_ADVISORY = "北海道・三陸沖後発地震注意情報"
+NANKAI_ADVISORY = "南海トラフ地震臨時情報"
+NANKAI_FOLLOWUP = "南海トラフ地震関連解説情報"
+NANKAI_STATUSES = ("調査中", "巨大地震注意", "巨大地震警戒", "調査終了")
 LIST_REFRESH_SECONDS = 20
 EVENT_LIMIT = 24
 INTENSITIES = ("1", "2", "3", "4", "5-", "5+", "6-", "6+", "7")
@@ -59,6 +66,61 @@ def catalog_entries(rows):
     return sorted(events, key=lambda entry: entry["occurredAt"] or entry["reportedAt"], reverse=True)[:EVENT_LIMIT]
 
 
+def advisory_entries(rows):
+    reports = []
+    for row in rows:
+        title = row.get("ttl") or ""
+        if row.get("ift") not in ("発表", "訂正", "取消") or not (
+            title == HOKKAIDO_ADVISORY or title.startswith((NANKAI_ADVISORY, NANKAI_FOLLOWUP))
+        ):
+            continue
+        try:
+            issued = datetime.fromisoformat(row.get("rdt"))
+        except (TypeError, ValueError):
+            continue
+        if issued.tzinfo is not None:
+            reports.append((issued, row.get("ctt") or "", row))
+    reports.sort(key=lambda entry: entry[:2], reverse=True)
+
+    results = {}
+    for issued, _, row in reports:
+        title = row["ttl"]
+        if title == HOKKAIDO_ADVISORY:
+            kind, name, status = "hokkaido", HOKKAIDO_ADVISORY, "発表あり"
+        elif title.startswith(NANKAI_ADVISORY):
+            kind, name = "nankai", NANKAI_ADVISORY
+            normalized = title.replace("（", "(").replace("）", ")")
+            status = next((item for item in NANKAI_STATUSES if normalized == f"{name}({item})"), "発表あり")
+        else:
+            continue
+        if kind in results:
+            continue
+        if row["ift"] == "取消":
+            status = "取消"
+        advisory = {"kind": kind, "title": name, "status": status, "reportedAt": row["rdt"]}
+        if status in ("巨大地震注意", "巨大地震警戒"):
+            for followup_time, _, followup in reports:
+                if followup_time <= issued:
+                    break
+                if followup["ttl"].startswith(NANKAI_FOLLOWUP) and ADVISORY_FOLLOWUP.fullmatch(followup.get("json") or ""):
+                    if followup["ift"] != "取消":
+                        advisory.update(followupRevision=followup["json"], followupAt=followup["rdt"])
+                    break
+        results[kind] = advisory
+    return list(results.values())
+
+
+def followup_headline(report):
+    head = report["Head"]
+    if (report["Control"]["Status"] != "通常" or not head["Title"].startswith(NANKAI_FOLLOWUP)
+            or head["InfoType"] == "取消"):
+        raise ValueError("Unexpected Nankai follow-up bulletin")
+    headline = head["Headline"]["Text"]
+    if not isinstance(headline, str):
+        raise ValueError("Invalid Nankai follow-up headline")
+    return {"headline": headline}
+
+
 def observations(report, event_id):
     head = report["Head"]
     if head["EventID"] != event_id or head.get("InfoType") == "取消":
@@ -91,6 +153,7 @@ class QuakeFeed:
         self.catalog_lock = asyncio.Lock()
         self.detail_lock = asyncio.Lock()
         self.events = []
+        self.advisories = []
         self.details = {}
         self.checked_at = None
         self.next_check = 0
@@ -106,8 +169,13 @@ class QuakeFeed:
             started_at = monotonic()
             if started_at >= self.next_check:
                 try:
-                    self.events = catalog_entries(await self.read("list.json"))
-                    revisions = {event["revision"] for event in self.events}
+                    rows = await self.read("list.json")
+                    events = catalog_entries(rows)
+                    advisories = advisory_entries(rows)
+                    revisions = {event["revision"] for event in events}
+                    revisions.update(entry["followupRevision"] for entry in advisories if "followupRevision" in entry)
+                    self.events = events
+                    self.advisories = advisories
                     self.details = {key: value for key, value in self.details.items() if key in revisions}
                     self.checked_at = datetime.now(timezone.utc).isoformat()
                     self.stale = False
@@ -119,6 +187,7 @@ class QuakeFeed:
                 raise HTTPException(503, "気象庁の地震情報を取得できません。")
             return {
                 "events": self.events,
+                "advisories": self.advisories,
                 "checkedAt": self.checked_at,
                 "stale": self.stale,
                 "refreshAfterMs": max(0, int((self.next_check - monotonic()) * 1000)),
@@ -135,6 +204,30 @@ class QuakeFeed:
                     raise HTTPException(502, "この地震の観測情報を取得できません。") from error
             return self.details[revision]
 
+    async def advisory_followup(self, revision):
+        async with self.detail_lock:
+            if not any(item.get("followupRevision") == revision for item in self.advisories):
+                raise HTTPException(404)
+            if revision in self.details:
+                return self.details[revision]
+            try:
+                result = followup_headline(await self.read(revision))
+            except (httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError) as error:
+                logger.warning("JMA advisory follow-up unavailable: %s", error)
+                raise HTTPException(502, "気象庁の続報を取得できません。") from error
+            if any(item.get("followupRevision") == revision for item in self.advisories):
+                self.details[revision] = result
+            return result
+
+    async def tsunami(self, filename):
+        try:
+            response = await self.client.get(JMA_TSUNAMI_FEED + filename, headers={"Cache-Control": "no-cache"})
+            response.raise_for_status()
+            return response.json()
+        except (httpx.HTTPError, ValueError) as error:
+            logger.warning("JMA tsunami report unavailable: %s", error)
+            raise HTTPException(502, "気象庁の津波情報を取得できません。") from error
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -143,7 +236,7 @@ async def lifespan(app: FastAPI):
         yield
 
 
-app = FastAPI(title="地震観測モニタ", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="地震観測モニタ", version="0.5.0", lifespan=lifespan)
 app.mount("/assets", StaticFiles(directory=ROOT / "assets"), name="assets")
 
 
@@ -172,3 +265,18 @@ async def earthquake_observations(event_id: str, request: Request):
     if event is None:
         raise HTTPException(404)
     return {"event": event, **await feed.detail(event)}
+
+@app.get("/api/advisory-followup/{revision}")
+async def get_advisory_followup(revision: str, request: Request):
+    if not ADVISORY_FOLLOWUP.fullmatch(revision):
+        raise HTTPException(404)
+    feed = request.app.state.feed
+    await feed.catalog()
+    return await feed.advisory_followup(revision)
+
+
+@app.get("/api/tsunami/{filename}")
+async def get_tsunami(filename: str, request: Request):
+    if request.url.query or (filename not in ("list.json", "clearweb.json") and not TSUNAMI_REPORT.fullmatch(filename)):
+        raise HTTPException(404)
+    return await request.app.state.feed.tsunami(filename)

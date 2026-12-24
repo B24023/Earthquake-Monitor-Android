@@ -77,7 +77,7 @@ try {
     Invoke-BuildTool $aapt2 @('link', '-I', $androidJar, '--manifest', $manifest, '--java', $generated,
         '-o', $unsigned, $resources)
 
-    $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src'), $generated -Recurse -Filter '*.java' -File |
+    $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src'), (Join-Path $PSScriptRoot 'src-local'), $generated -Recurse -Filter '*.java' -File |
         Select-Object -ExpandProperty FullName)
     $classpath = (@($androidJar) + $dependencies) -join [IO.Path]::PathSeparator
     Invoke-BuildTool $javac (@('--release', '11', '-encoding', 'UTF-8', '-classpath', $classpath, '-d', $classes) + $sources)
@@ -104,7 +104,7 @@ try {
         $page = $index.Replace('<!-- android-footer -->', $footer)
         [IO.File]::WriteAllText($androidIndex, $page, [Text.UTF8Encoding]::new($false))
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($apk, $androidIndex, 'assets/index.html')
-        $webFiles = 'assets/monitor.css', 'assets/monitor.js', 'assets/realtime.js', 'assets/tsunami.js', 'assets/tsunami-regions.json', 'assets/land.json'
+        $webFiles = 'assets/monitor.css', 'assets/monitor.js', 'assets/realtime.js', 'assets/earthquake-news.js', 'assets/tsunami.js', 'assets/tsunami-regions.json', 'assets/land.json', 'assets/weather.css', 'assets/weather.js'
         foreach ($file in $webFiles) {
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $apk, (Join-Path $project $file), "assets/$file")

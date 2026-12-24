@@ -8,13 +8,21 @@ from time import monotonic
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 
 ROOT = Path(__file__).resolve().parent
 JMA_FEED = "https://www.jma.go.jp/bosai/quake/data/"
 JMA_TSUNAMI_FEED = "https://www.jma.go.jp/bosai/tsunami/data/"
+JMA_NEWS_HOST = "https://www.data.jma.go.jp"
+NEWS_PATHS = {
+    "latest.xml": "/developer/xml/feed/eqvol.xml",
+    "history.xml": "/developer/xml/feed/eqvol_l.xml",
+    "forecasts.html": "/eew/data/nc/fc_hist/index.html",
+}
+NEWS_REPORT = re.compile(r"[0-9]{14}_[0-9]+_(?:VXSE5[123]|VXSE6[12]|VYSE5[012])_[A-Za-z0-9]+\.xml")
+NEWS_MAX_BYTES = 2 * 1024 * 1024
 TSUNAMI_REPORT = re.compile(r"[0-9]{14}_[0-9]{14}_VTSE41_[0-9]+\.json")
 ADVISORY_FOLLOWUP = re.compile(r"[0-9]{14}_[0-9]{14}_VYSE51_[0-9]+\.json")
 HOKKAIDO_ADVISORY = "北海道・三陸沖後発地震注意情報"
@@ -236,7 +244,7 @@ async def lifespan(app: FastAPI):
         yield
 
 
-app = FastAPI(title="地震観測モニタ", version="0.5.0", lifespan=lifespan)
+app = FastAPI(title="地震観測モニタ", version="0.6.0", lifespan=lifespan)
 app.mount("/assets", StaticFiles(directory=ROOT / "assets"), name="assets")
 
 
@@ -280,3 +288,35 @@ async def get_tsunami(filename: str, request: Request):
     if request.url.query or (filename not in ("list.json", "clearweb.json") and not TSUNAMI_REPORT.fullmatch(filename)):
         raise HTTPException(404)
     return await request.app.state.feed.tsunami(filename)
+
+@app.get("/api/earthquake-news/{filename}", response_class=Response)
+async def earthquake_news(filename: str, request: Request):
+    path = NEWS_PATHS.get(filename)
+    if request.url.query or (path is None and not NEWS_REPORT.fullmatch(filename)):
+        raise HTTPException(404)
+    path = path or "/developer/xml/data/" + filename
+    try:
+        async with request.app.state.feed.client.stream("GET", JMA_NEWS_HOST + path) as upstream:
+            if upstream.status_code == 404:
+                raise HTTPException(404)
+            upstream.raise_for_status()
+            data = bytearray()
+            async for chunk in upstream.aiter_bytes():
+                if len(data) + len(chunk) > NEWS_MAX_BYTES:
+                    raise HTTPException(502, "気象庁の公開データが大きすぎます。")
+                data.extend(chunk)
+    except httpx.HTTPError as error:
+        logger.warning("JMA earthquake news unavailable: %s", error)
+        raise HTTPException(502, "気象庁の公開データを取得できません。") from error
+    return Response(bytes(data), media_type="text/plain", headers={"Cache-Control": "no-store"})
+
+@app.get("/api/weather", response_class=Response)
+async def weather(request: Request):
+    if request.url.query:
+        raise HTTPException(404)
+    try:
+        upstream = await request.app.state.feed.client.get("https://217.142.233.105/api/weather")
+        upstream.raise_for_status()
+        return Response(upstream.content, media_type="application/json", headers={"Cache-Control": "no-store"})
+    except httpx.HTTPError as error:
+        raise HTTPException(502, "気象・水害情報を取得できません。") from error

@@ -191,14 +191,23 @@
 
     function syncPage(fromNavigation) {
         const showTsunami = window.location.hash === "#tsunami";
-        document.querySelector("main").dataset.view = showTsunami ? "tsunami" : "earthquake";
+        const showNews = window.location.hash === "#earthquake-news";
+        const showWeather = window.location.hash === "#weather";
+        const view = showWeather ? "weather" : showTsunami ? "tsunami" : showNews ? "earthquake-news" : "earthquake";
+        find("weather-page").hidden = !showWeather;
+        document.querySelector("main").dataset.view = view;
         page.hidden = !showTsunami;
-        find("earthquake-page").hidden = showTsunami;
-        find(showTsunami ? "tsunami-nav" : "earthquake-nav").setAttribute("aria-current", "page");
-        find(showTsunami ? "earthquake-nav" : "tsunami-nav").removeAttribute("aria-current");
+        find("earthquake-news-page").hidden = !showNews;
+        find("earthquake-page").hidden = showTsunami || showNews || showWeather;
+        for (const id of ["earthquake", "earthquake-news", "tsunami", "weather"]) {
+            if (id === view) find(id + "-nav").setAttribute("aria-current", "page");
+            else find(id + "-nav").removeAttribute("aria-current");
+        }
         if (fromNavigation) {
             window.scrollTo(0, 0);
             if (showTsunami) find("tsunami-title").focus({ preventScroll: true });
+            if (showNews) find("earthquake-news-title").focus({ preventScroll: true });
+            if (showWeather) find("weather-title").focus({ preventScroll: true });
         }
         window.clearTimeout(timer);
         if (showTsunami) {

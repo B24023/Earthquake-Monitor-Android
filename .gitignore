@@ -38,3 +38,4 @@ key.properties
 
 # Local station list from the earlier image-based monitor
 /stations.json
+/android/google-services.json

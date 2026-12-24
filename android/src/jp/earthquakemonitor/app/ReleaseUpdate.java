@@ -20,6 +20,10 @@ final class ReleaseUpdate {
     }
 
     static ReleaseUpdate forTag(String tag, String installedVersion) {
+        return forTag(tag, installedVersion, false);
+    }
+
+    static ReleaseUpdate forTag(String tag, String installedVersion, boolean allowSameVersion) {
         if (tag == null || installedVersion == null) return null;
         Matcher available = VERSION.matcher(tag);
         Matcher installed = VERSION.matcher(installedVersion);
@@ -28,7 +32,7 @@ final class ReleaseUpdate {
             int order = Integer.compare(Integer.parseInt(available.group(part)), Integer.parseInt(installed.group(part)));
             if (order != 0) return order > 0 ? new ReleaseUpdate(tag) : null;
         }
-        return null;
+        return allowSameVersion ? new ReleaseUpdate(tag) : null;
     }
 
     static ReleaseUpdate fromRelease(JSONObject release, String installedVersion) {

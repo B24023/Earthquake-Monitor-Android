@@ -34,6 +34,7 @@ final class AppUpdates {
     private static final long MIN_REQUEST_INTERVAL_MS = 15 * 60_000L;
     private static final int MAX_RESPONSE_CHARS = 256_000;
     private static final int NOTIFICATION_ID = 103;
+    private static final int TEST_NOTIFICATION_ID = 202;
     private static final String CHANNEL = "app_updates";
     private static final String BACKGROUND_NOTICES = "background_notices";
     private static final String CHECKED_AT = "checked_at";
@@ -58,7 +59,12 @@ final class AppUpdates {
     static void setBackgroundNotices(Context context, boolean enabled) {
         preferences(context).edit().putBoolean(BACKGROUND_NOTICES, enabled).apply();
         UpdateCheckService.syncSchedule(context);
-        if (!enabled) context.getSystemService(NotificationManager.class).cancel(NOTIFICATION_ID);
+        PushClient.sync(context);
+        if (!enabled) {
+            NotificationManager notifications = context.getSystemService(NotificationManager.class);
+            notifications.cancel(NOTIFICATION_ID);
+            notifications.cancel(TEST_NOTIFICATION_ID);
+        }
     }
 
     static void check(Context context, Consumer<ReleaseUpdate> callback) {
@@ -84,24 +90,31 @@ final class AppUpdates {
     }
 
     static void notifyInBackground(Context context, ReleaseUpdate update) {
-        if (foreground || !needsOffer(context, update) || !backgroundNoticesEnabled(context)) return;
+        notifyUpdate(context, update, false);
+    }
+
+    static void notifyUpdate(Context context, ReleaseUpdate update, boolean test) {
+        if (update == null || !backgroundNoticesEnabled(context)) return;
+        if (!test && (foreground || !needsOffer(context, update))) return;
 
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(
                 CHANNEL, "アプリのアップデート", NotificationManager.IMPORTANCE_DEFAULT));
         if (manager.getNotificationChannel(CHANNEL).getImportance() == NotificationManager.IMPORTANCE_NONE) return;
 
-        PendingIntent download = PendingIntent.getActivity(context, NOTIFICATION_ID, browserIntent(context, update),
+        int id = test ? TEST_NOTIFICATION_ID : NOTIFICATION_ID;
+        String title = test ? "【テスト】地震観測モニタのアップデート" : "地震観測モニタのアップデート";
+        PendingIntent download = PendingIntent.getActivity(context, id, browserIntent(context, update),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification notification = new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle("地震観測モニタのアップデート")
+                .setContentTitle(title)
                 .setContentText(update.tag + " の APK をブラウザでダウンロードできます。")
                 .setContentIntent(download)
                 .setAutoCancel(true)
                 .build();
-        manager.notify(NOTIFICATION_ID, notification);
-        rememberOffer(context, update);
+        manager.notify(id, notification);
+        if (!test) rememberOffer(context, update);
     }
 
     private static Intent browserIntent(Context context, ReleaseUpdate update) {

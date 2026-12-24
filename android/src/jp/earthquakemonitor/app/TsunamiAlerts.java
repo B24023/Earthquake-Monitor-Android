@@ -82,6 +82,7 @@ final class TsunamiAlerts {
         if (selection == null) prefs.edit().remove("region").remove("notified").apply();
         else prefs.edit().putString("region", selection.code).remove("notified").apply();
         notifications.cancel(NOTIFICATION_ID);
+        PushClient.sync(context);
         updateScreen();
         schedule();
     }

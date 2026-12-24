@@ -8,6 +8,11 @@ Android 8.0 以降に対応しています。Android 版は Web 版と同じ画�
 
 モニタは、P2P地震情報の緊急地震速報（警報）を受信した時点で、対象地域と警報の発表時刻をポップアップに補助表示します。発表の更新や取消に対応し、同じ地震の観測結果が届くと観測最大震度を表示します。直近の震度3以上の観測結果も、気象庁の地震一覧に載るまで表示します。ポップアップは一覧への掲載時か発生から10分で閉じます。発生時刻を含まない警報では、発表時刻を表示期限の起点にします。[P2P地震情報 API 仕様](https://www.p2pquake.net/develop/json_api_v2/) · [二次利用条件](https://www.p2pquake.net/secondary_use/)
 
+### 地震ニュース（v1.6.0）
+
+- 「地震ニュース」タブで震度速報、震源情報、震源・震度情報、顕著な地震の震源要素更新、長周期地震動の観測情報、南海トラフ地震臨時情報・関連解説情報を新着順で読めます。種類で絞り込み、気象庁が配信した本文を開けます。[気象庁の公開 XML](https://xml.kishou.go.jp/xmlpull.html)
+- 緊急地震速報は、警報を P2P地震情報から受信します。予報は気象庁の公開履歴を表示し、発表から掲載まで10〜30分程度かかります。[警報の配信元](https://www.p2pquake.net/develop/) · [予報の公開履歴](https://www.data.jma.go.jp/eew/data/nc/fc_hist/index.html)
+
 ### 登録地域の津波警告（v1.5.0）
 
 - Android 版の画面下部にある「地域登録」で市町村名を検索し、該当する津波予報区を端末内に保存できます。境界にまたがる市町村では、対応する沿岸を確認して選べます。[気象庁の津波予報区と市町村の対応表](https://www.jma.go.jp/jma/kishou/know/jishin/joho/tsunami-yohoku.html)
@@ -65,3 +70,9 @@ python3 -m venv .venv
 - 背景地図は [Natural Earth 1:50m Admin 0 Countries v5.1.2](https://github.com/nvkelso/natural-earth-vector/tree/v5.1.2/geojson) を日本周辺向けに抽出したものです。[Natural Earth の利用条件](https://www.naturalearthdata.com/about/terms-of-use/)
 
 画面には気象庁の発表後に反映されます。発生時刻・発表時刻・アプリが最後に一覧を取得した時刻をそれぞれ表示します。
+
+## 気象・水害と Oracle Cloud 配信（v1.7.0）
+
+「気象・水害」で iOS 版と同じサーバーから指定河川洪水予報と大雨警報・注意報を表示します。通知ワーカーは Oracle Cloud Compute 上で動き、緊急地震速報、観測最大震度5弱以上、登録した津波予報区の警報・注意報、更新案内を FCM に配信します。[Oracle Cloud の配備手順](push-server/README.md)
+
+FCM 対応 APK は android/google-services.json を配置して Android Studio からビルドします。コマンドラインでのビルドには Gradle 8.13 と JDK 21 を使えます。通知設定からバックグラウンド受信を開始します。

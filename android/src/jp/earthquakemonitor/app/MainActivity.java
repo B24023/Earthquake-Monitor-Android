@@ -42,6 +42,7 @@ public final class MainActivity extends Activity {
     private static final String API = "/api/earthquakes";
     private static final String ADVISORY_FOLLOWUP = "/api/advisory-followup/";
     private static final String TSUNAMI = "/api/tsunami/";
+    private static final String NEWS = "/api/earthquake-news/";
     private static final String P2P_HOST = "api.p2pquake.net";
     private static final String NOTIFICATION_SETTINGS = "/settings/notifications";
     private static final String REGION_SETTINGS = "/settings/tsunami-region";
@@ -122,6 +123,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        PushClient.sync(this);
         WarningMonitoringService.setScreenVisible(true);
         resumed = true;
         AppUpdates.setForeground(true);
@@ -328,7 +330,7 @@ public final class MainActivity extends Activity {
         if (!AppUpdates.needsOffer(this, update) || tsunamiPanel != null
                 || (tsunamiState != null && tsunamiState.alert != null)) return;
         if (!canCheckForUpdates()) {
-            AppUpdates.notifyInBackground(this, update);
+            if (!PushClient.available(this)) AppUpdates.notifyInBackground(this, update);
             return;
         }
 
@@ -337,7 +339,7 @@ public final class MainActivity extends Activity {
                 "document.querySelector('#recent-earthquake[open], #tsunami-page:not([hidden])[data-alert]') === null",
                 clear -> {
                     if (!canCheckForUpdates()) {
-                        AppUpdates.notifyInBackground(this, update);
+                        if (!PushClient.available(this)) AppUpdates.notifyInBackground(this, update);
                     } else if ("true".equals(clear) && hasWindowFocus()) {
                         AppUpdates.openDownload(this, update);
                     } else {
@@ -348,7 +350,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showNotificationSettings() {
-        boolean running = WarningMonitoringService.isRunning();
+        boolean running = PushClient.available(this) ? PushClient.warnings(this) : WarningMonitoringService.isRunning();
         boolean updateNotices = AppUpdates.backgroundNoticesEnabled(this);
         String[] actions = {
             running ? "バックグラウンド受信を停止" : "バックグラウンド受信を開始",
@@ -360,7 +362,8 @@ public final class MainActivity extends Activity {
                 .setTitle("地震速報・津波の通知")
                 .setItems(actions, (dialog, position) -> {
                     if (position == 0 && running) {
-                        WarningMonitoringService.stop(this);
+                        if (PushClient.available(this)) PushClient.setWarnings(this, false);
+                        else WarningMonitoringService.stop(this);
                     } else if (position == 0) {
                         withNotificationPermission(this::startWarningMonitor);
                     } else if (position == 1) {
@@ -378,6 +381,10 @@ public final class MainActivity extends Activity {
     }
 
     private void startWarningMonitor() {
+        if (PushClient.available(this)) {
+            PushClient.setWarnings(this, true);
+            return;
+        }
         if (!EarthquakeNotifications.canMonitor(this)) {
             Toast.makeText(this, "監視状態と、地震速報または登録地域の津波通知を許可してください。", Toast.LENGTH_LONG).show();
             openSystemNotificationSettings();
@@ -436,7 +443,7 @@ public final class MainActivity extends Activity {
             String host = uri.getHost();
             if (request.isForMainFrame() && request.hasGesture() && "https".equals(uri.getScheme())
                     && ("www.jma.go.jp".equals(host) || "www.naturalearthdata.com".equals(host)
-                        || "www.p2pquake.net".equals(host))) {
+                        || "www.p2pquake.net".equals(host) || isNewsSource(uri))) {
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, uri));
                 } catch (ActivityNotFoundException error) {
@@ -468,11 +475,17 @@ public final class MainActivity extends Activity {
                     return asset("assets/realtime.js", "text/javascript");
                 case "/assets/tsunami.js":
                     return asset("assets/tsunami.js", "text/javascript");
+                case "/assets/earthquake-news.js":
+                    return asset("assets/earthquake-news.js", "text/javascript");
+                case "/assets/weather.css":
+                    return asset("assets/weather.css", "text/css");
+                case "/assets/weather.js":
+                    return asset("assets/weather.js", "text/javascript");
                 case "/assets/land.json":
                     return asset("assets/land.json", "application/json");
                 default:
                     if (path.equals(API) || path.startsWith(API + "/") || (uri.getEncodedQuery() == null
-                            && (path.startsWith(ADVISORY_FOLLOWUP) || path.startsWith(TSUNAMI)))) {
+                            && (path.startsWith(ADVISORY_FOLLOWUP) || path.startsWith(TSUNAMI) || path.startsWith(NEWS) || "/api/weather".equals(path)))) {
                         return api(path);
                     }
                     return response(404, "Not Found", "");
@@ -482,6 +495,13 @@ public final class MainActivity extends Activity {
 
     private static boolean isAppOrigin(Uri uri) {
         return "https".equals(uri.getScheme()) && HOST.equals(uri.getEncodedAuthority());
+    }
+
+    private static boolean isNewsSource(Uri uri) {
+        String path = uri.getPath();
+        return path != null && (("www.data.jma.go.jp".equals(uri.getEncodedAuthority())
+                && (path.startsWith("/developer/xml/data/") || path.startsWith("/eew/data/nc/fc_hist/")))
+                || ("xml.kishou.go.jp".equals(uri.getEncodedAuthority()) && "/xmlpull.html".equals(path)));
     }
 
     private static boolean isP2pEndpoint(Uri uri) {
@@ -502,6 +522,18 @@ public final class MainActivity extends Activity {
     private WebResourceResponse api(String path) {
         boolean catalog = path.equals(API);
         try {
+            if ("/api/weather".equals(path)) {
+                byte[] data = EarthquakeNewsFeed.read("weather");
+                return data == null ? response(502, "Bad Gateway", "{}")
+                        : new WebResourceResponse("application/json", "UTF-8", 200, "OK",
+                                Collections.singletonMap("Cache-Control", "no-store"), new ByteArrayInputStream(data));
+            }
+            if (path.startsWith(NEWS)) {
+                byte[] data = EarthquakeNewsFeed.read(path.substring(NEWS.length()));
+                return data == null ? response(404, "Not Found", "{}")
+                        : new WebResourceResponse("text/plain", "UTF-8", 200, "OK",
+                                Collections.singletonMap("Cache-Control", "no-store"), new ByteArrayInputStream(data));
+            }
             if (path.startsWith(TSUNAMI)) {
                 String data = QuakeFeed.tsunami(path.substring(TSUNAMI.length()));
                 return data == null ? response(404, "Not Found", "{}") : response(200, "OK", data);

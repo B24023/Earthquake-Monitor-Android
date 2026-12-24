@@ -14,7 +14,7 @@ public final class UpdateCheckService extends JobService {
 
     static void syncSchedule(Context context) {
         JobScheduler jobs = context.getSystemService(JobScheduler.class);
-        if (!AppUpdates.backgroundNoticesEnabled(context)) {
+        if (PushClient.available(context) || !AppUpdates.backgroundNoticesEnabled(context)) {
             jobs.cancel(JOB_ID);
         } else if (jobs.getPendingJob(JOB_ID) == null) {
             JobInfo check = new JobInfo.Builder(JOB_ID, new ComponentName(context, UpdateCheckService.class))
@@ -30,7 +30,7 @@ public final class UpdateCheckService extends JobService {
 
     @Override
     public boolean onStartJob(JobParameters params) {
-        if (!AppUpdates.backgroundNoticesEnabled(this)) return false;
+        if (PushClient.available(this) || !AppUpdates.backgroundNoticesEnabled(this)) return false;
         activeJob = params;
         AppUpdates.check(this, update -> {
             if (activeJob != params) return;

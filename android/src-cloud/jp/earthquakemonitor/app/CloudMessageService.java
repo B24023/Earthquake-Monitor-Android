@@ -21,6 +21,29 @@ public final class CloudMessageService extends FirebaseMessagingService {
 
     private void show(Map<String, String> data) {
         String kind = data.getOrDefault("kind", "");
+        if ("admin_notice".equals(kind)) {
+            if (!AppUpdates.backgroundNoticesEnabled(this)) return;
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (!manager.areNotificationsEnabled()) return;
+            manager.createNotificationChannel(new android.app.NotificationChannel(
+                    "app_updates", "アプリのアップデート", NotificationManager.IMPORTANCE_DEFAULT));
+            String url = data.get("apk_url");
+            Intent open = new Intent(this, MainActivity.class);
+            if (url != null && url.startsWith("https://")) {
+                open = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+                open.addCategory(Intent.CATEGORY_BROWSABLE);
+            }
+            int id = data.hashCode();
+            PendingIntent tap = PendingIntent.getActivity(this, id, open,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            String body = data.get("body");
+            Notification notice = new Notification.Builder(this, "app_updates")
+                    .setSmallIcon(R.drawable.ic_notification).setContentTitle(data.get("title"))
+                    .setContentText(body).setStyle(new Notification.BigTextStyle().bigText(body))
+                    .setContentIntent(tap).setGroup("monitor_admin_notice").setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY).setAutoCancel(true).build();
+            manager.notify("admin_notice", id, notice);
+            return;
+        }
         if ("update".equals(kind)) {
             try {
                 String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;

@@ -64,7 +64,7 @@ tasks.register('prepareMonitorAssets') {
         def output = webAssets.get().asFile
         copy { from '../assets'; into new File(output, 'assets') }
         copy { from 'licenses'; into new File(output, 'licenses') }
-        def footer = '<p style="font-size: .7rem">登録した地域に津波警報・注意報が出ると、警告画面を表示します。</p>' + '<p style="font-size: .7rem">v' + appVersion + ' · <a href="/settings/notifications">通知設定</a> · <a href="/settings/tsunami-region">地域登録</a></p>'
+        def footer = '<span>v' + appVersion + '</span><a href="/settings/notifications">通知設定</a>'
         new File(output, 'index.html').setText(file('../index.html').getText('UTF-8').replace('<!-- android-footer -->', footer), 'UTF-8')
     }
 }

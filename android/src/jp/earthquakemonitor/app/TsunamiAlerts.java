@@ -17,7 +17,11 @@ import org.json.JSONException;
 import java.io.IOException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.function.Consumer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 final class TsunamiAlerts {
     static final String OPEN = "jp.earthquakemonitor.app.OPEN_TSUNAMI_WARNING";
@@ -32,15 +36,13 @@ final class TsunamiAlerts {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Runnable poll = this::poll;
-    private Consumer<State> screen;
-    private TsunamiRegions.Region region;
-    private TsunamiBulletins.Snapshot snapshot;
+    private List<String> registered = Collections.emptyList();
+    private Map<String, TsunamiBulletins.Snapshot> snapshots = Collections.emptyMap();
+    private boolean screenVisible;
     private boolean service;
     private boolean busy;
     private long generation;
     private long nextPoll;
-    private long checkedAt;
-    private boolean failed;
 
     static TsunamiAlerts get(Context context) {
         // The activity and monitoring service both call this on the main thread.
@@ -52,7 +54,13 @@ final class TsunamiAlerts {
         this.context = context;
         prefs = context.getSharedPreferences("tsunami_alerts", Context.MODE_PRIVATE);
         notifications = context.getSystemService(NotificationManager.class);
-        region = TsunamiRegions.find(context, prefs.getString("region", ""));
+        // The first code remains the user's original forecast area when upgrading.
+        String stored = prefs.getString("regions", prefs.getString("region", ""));
+        List<String> codes = new ArrayList<>();
+        for (String code : stored.split(",")) {
+            if (codes.size() < 3 && !codes.contains(code) && TsunamiRegions.find(context, code) != null) codes.add(code);
+        }
+        registered = Collections.unmodifiableList(codes);
         createChannel();
     }
 
@@ -68,28 +76,33 @@ final class TsunamiAlerts {
                 && notifications.getNotificationChannel(CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE;
     }
 
-    TsunamiRegions.Region region() {
-        return region;
+    List<String> codes() {
+        return registered;
     }
 
-    void register(TsunamiRegions.Region selection) {
-        if (region == selection) return;
-        region = selection;
-        snapshot = null;
-        failed = false;
-        nextPoll = checkedAt = 0;
+    void setRegions(List<String> codes) {
+        if (codes.equals(registered)) return;
+        SharedPreferences.Editor editor = prefs.edit().putString("regions", String.join(",", codes));
+        if (codes.isEmpty()) editor.remove("region");
+        else editor.putString("region", codes.get(0));
+        for (String old : registered) {
+            if (codes.contains(old)) continue;
+            notifications.cancel(old, NOTIFICATION_ID);
+            notifications.cancel("tsunami:" + old, 170);
+            editor.remove("notified:" + old);
+        }
+        editor.apply();
+        registered = Collections.unmodifiableList(new ArrayList<>(codes));
+        snapshots = Collections.emptyMap();
+        nextPoll = 0;
         generation++;
-        if (selection == null) prefs.edit().remove("region").remove("notified").apply();
-        else prefs.edit().putString("region", selection.code).remove("notified").apply();
-        notifications.cancel(NOTIFICATION_ID);
         PushClient.sync(context);
-        updateScreen();
         schedule();
     }
 
-    void watch(Consumer<State> listener) {
-        screen = listener;
-        updateScreen();
+    // While the app is visible the shared monitor page renders the full-screen alerts.
+    void setVisible(boolean visible) {
+        screenVisible = visible;
         schedule();
     }
 
@@ -98,65 +111,61 @@ final class TsunamiAlerts {
         schedule();
     }
 
+    private boolean shouldPoll() {
+        return service && !screenVisible && !registered.isEmpty();
+    }
+
     private void schedule() {
         main.removeCallbacks(poll);
-        if (region != null && (screen != null || service) && !busy) {
+        if (shouldPoll() && !busy) {
             main.postDelayed(poll, Math.max(0, nextPoll - SystemClock.elapsedRealtime()));
         }
     }
 
     private void poll() {
-        if (region == null || (screen == null && !service) || busy) return;
+        if (!shouldPoll() || busy) return;
         busy = true;
         long request = generation;
-        String code = region.code;
-        TsunamiBulletins.Snapshot previous = snapshot;
+        List<String> codes = registered;
+        Map<String, TsunamiBulletins.Snapshot> previous = snapshots;
         nextPoll = SystemClock.elapsedRealtime() + POLL_MS;
         worker.execute(() -> {
-            TsunamiBulletins.Snapshot result = null;
+            Map<String, TsunamiBulletins.Snapshot> results = new HashMap<>();
+            Map<String, String> files = new HashMap<>();
+            // Every forecast area must be evaluated against the same JMA reports.
+            TsunamiBulletins.Fetch fetch = name -> {
+                if (!files.containsKey(name)) files.put(name, QuakeFeed.tsunami(name));
+                return files.get(name);
+            };
             try {
-                result = TsunamiBulletins.poll(code, previous, QuakeFeed::tsunami);
+                for (String code : codes) {
+                    results.put(code, TsunamiBulletins.poll(code, previous.get(code), fetch));
+                }
             } catch (IOException | JSONException failure) {
                 Log.w("QuakeMonitor", "Unable to confirm JMA tsunami bulletin", failure);
             }
-            TsunamiBulletins.Snapshot verified = result;
-            main.post(() -> complete(request, verified));
+            main.post(() -> {
+                busy = false;
+                if (request == generation && results.size() == codes.size()) {
+                    snapshots = results;
+                    for (String code : codes) {
+                        TsunamiBulletins.Alert alert = results.get(code).alert;
+                        if (alert == null) {
+                            notifications.cancel(code, NOTIFICATION_ID);
+                            prefs.edit().remove("notified:" + code).apply();
+                        } else if (shouldPoll() && notificationsEnabled()) {
+                            notifyIfNew(TsunamiRegions.find(context, code), alert);
+                        }
+                    }
+                }
+                schedule();
+            });
         });
     }
 
-    private void complete(long request, TsunamiBulletins.Snapshot verified) {
-        busy = false;
-        if (request == generation) {
-            failed = verified == null;
-            if (!failed) {
-                snapshot = verified;
-                checkedAt = SystemClock.elapsedRealtime();
-                TsunamiBulletins.Alert alert = verified.alert;
-                if (alert == null) {
-                    notifications.cancel(NOTIFICATION_ID);
-                    if (prefs.contains("notified")) prefs.edit().remove("notified").apply();
-                } else if (screen == null && service && notificationsEnabled()) {
-                    notifyIfNew(alert);
-                }
-            }
-            updateScreen();
-        }
-        schedule();
-    }
-
-    State state() {
-        TsunamiBulletins.Alert active = snapshot == null ? null : snapshot.alert;
-        boolean stale = failed || (snapshot != null && SystemClock.elapsedRealtime() - checkedAt > 2 * POLL_MS);
-        return new State(region, active, stale, snapshot != null);
-    }
-
-    private void updateScreen() {
-        if (screen != null) screen.accept(state());
-    }
-
-    private void notifyIfNew(TsunamiBulletins.Alert alert) {
+    private void notifyIfNew(TsunamiRegions.Region region, TsunamiBulletins.Alert alert) {
         String key = alert.key(region.code);
-        if (key.equals(prefs.getString("notified", ""))) return;
+        if (key.equals(prefs.getString("notified:" + region.code, ""))) return;
         Intent open = new Intent(context, MainActivity.class).setAction(OPEN)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent details = PendingIntent.getActivity(context, NOTIFICATION_ID, open, PendingIntent.FLAG_IMMUTABLE);
@@ -173,21 +182,8 @@ final class TsunamiAlerts {
                 .setAutoCancel(true)
                 .setWhen(alert.issuedAt.toEpochMilli())
                 .build();
-        notifications.notify(NOTIFICATION_ID, warning);
-        prefs.edit().putString("notified", key).apply();
+        notifications.notify(region.code, NOTIFICATION_ID, warning);
+        prefs.edit().putString("notified:" + region.code, key).apply();
     }
 
-    static final class State {
-        final TsunamiRegions.Region region;
-        final TsunamiBulletins.Alert alert;
-        final boolean stale;
-        final boolean checked;
-
-        State(TsunamiRegions.Region region, TsunamiBulletins.Alert alert, boolean stale, boolean checked) {
-            this.region = region;
-            this.alert = alert;
-            this.stale = stale;
-            this.checked = checked;
-        }
-    }
 }

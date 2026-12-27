@@ -30,7 +30,22 @@ final class EarthquakeNewsFeed {
         return readURL(JMA + path);
     }
 
+    static byte[] hazard(String name) throws IOException {
+        String path;
+        switch (name) {
+            case "warnings": path = "warning/data/r8/map.json"; break;
+            case "areas": path = "common/const/area.json"; break;
+            case "volcano": path = "volcano/data/warning.json"; break;
+            default: return null;
+        }
+        return readURL("https://www.jma.go.jp/bosai/" + path, 12 * 1024 * 1024);
+    }
+
     private static byte[] readURL(String url) throws IOException {
+        return readURL(url, MAX_BYTES);
+    }
+
+    private static byte[] readURL(String url, int maxBytes) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
         connection.setConnectTimeout(4_000);
         connection.setReadTimeout(6_000);
@@ -44,7 +59,7 @@ final class EarthquakeNewsFeed {
                 byte[] buffer = new byte[4096];
                 int count;
                 while ((count = input.read(buffer)) != -1) {
-                    if (content.size() + count > MAX_BYTES) throw new IOException("JMA response exceeds size limit");
+                    if (content.size() + count > maxBytes) throw new IOException("JMA response exceeds size limit");
                     content.write(buffer, 0, count);
                 }
                 return content.toByteArray();

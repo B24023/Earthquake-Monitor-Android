@@ -1,89 +1,28 @@
 (() => {
+    const regionSettings = monitorSettings("regions", []);
     const base = "/api/tsunami/";
-    const bulletinPattern = /^[0-9]{14}_[0-9]{14}_VTSE41_[0-9]+\.json$/;
-    const observationPattern = /^[0-9]{14}_[0-9]{14}_VTSE5[12]_[0-9]+\.json$/;
-    const bulletinTypes = new Set(["発表", "訂正", "取消"]);
-    const levels = new Map([["53", "major"], ["52", "major"], ["51", "warning"], ["62", "advisory"]]);
-    const releases = new Set(["50", "60", "72", "73"]);
-    const forecasts = new Set(["00", "71"]);
-    const labels = new Map([
-        ["major", "大津波警報"], ["warning", "津波警報"], ["advisory", "津波注意報"],
-        ["released", "解除・津波予報への切り替え"],
-    ]);
+    const { labels, refresh: readSnapshot, forRegions } = TsunamiBulletins;
     const page = find("tsunami-page");
     const refreshButton = find("tsunami-refresh");
+    const regionDialog = find("tsunami-region-dialog");
+    const search = find("tsunami-region-search");
+    const choice = find("tsunami-region-choice");
+    const alertDialog = find("tsunami-alert");
+    const banner = find("tsunami-banner");
     let snapshot;
     let renderedReport;
+    let regions = [];
+    let registered = [];
+    let editing = -1;
+    let saving = false;
+    let loaded = false;
+    let loadingRegions = false;
+    const acknowledged = new Set();
+    let shown;
+    let stale = false;
     let suspended = false;
     let loading = false;
     let timer;
-
-    function latestBulletin(rows, clear) {
-        // JMA's public tsunami map uses clearweb.w as the boundary for past warning bulletins.
-        const clearTime = clear?.w;
-        if (!Array.isArray(rows) || typeof clearTime !== "string"
-            || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})?$/.test(clearTime)) {
-            throw new Error("Invalid tsunami catalog");
-        }
-        const jstTime = clearTime.length === 19 ? `${clearTime}+09:00` : clearTime;
-        const clearedAt = Date.parse(jstTime);
-        if (!Number.isFinite(clearedAt)) throw new Error("Invalid tsunami clear time");
-        const candidates = [];
-        for (const row of rows) {
-            if (typeof row?.json !== "string" || typeof row.ift !== "string") throw new Error("Invalid tsunami entry");
-            if (row.ift.includes("_K") || observationPattern.test(row.json)) continue;
-            const publishedAt = Date.parse(row.rdt);
-            if (!bulletinPattern.test(row.json) || !Number.isFinite(publishedAt)
-                || !bulletinTypes.has(row.ift) || typeof row.eid !== "string") {
-                throw new Error("Invalid tsunami bulletin");
-            }
-            if (publishedAt > clearedAt) candidates.push(row);
-        }
-        candidates.sort((first, second) => Date.parse(second.rdt) - Date.parse(first.rdt)
-            || second.json.localeCompare(first.json));
-        return { bulletin: candidates[0], clearedAt };
-    }
-
-    function maximumHeight(value) {
-        if (typeof value !== "number" && typeof value !== "string") return "";
-        const height = String(value).trim().normalize("NFKC");
-        if (height === "巨大" || height === "高い") return height;
-        const numeric = height.match(/^(<|>|≧|≥)?([0-9]+(?:\.[0-9]+)?)(\+)?$/);
-        if (!numeric) return "";
-        const suffix = { "<": "未満", ">": "超", "≧": "以上", "≥": "以上" }[numeric[1]] || "";
-        return `${numeric[2]} m${suffix}${numeric[3] ? "＋" : ""}`;
-    }
-
-    function readReport(bulletin, detail) {
-        const head = detail?.Head;
-        if (detail?.Control?.Status !== "通常" || head?.EventID !== bulletin.eid || head?.InfoType !== bulletin.ift
-            || Date.parse(head?.ReportDateTime) !== Date.parse(bulletin.rdt)) throw new Error("Mismatched tsunami report");
-        const text = head.Headline?.Text;
-        const report = { reportedAt: bulletin.rdt, headline: typeof text === "string" ? text.trim() : "", groups: new Map() };
-        if (bulletin.ift === "取消") {
-            report.canceled = true;
-            return report;
-        }
-
-        const entries = detail.Body?.Tsunami?.Forecast?.Item;
-        if (!Array.isArray(entries) || !entries.length) throw new Error("Missing tsunami forecast areas");
-        for (const entry of entries) {
-            const code = entry?.Category?.Kind?.Code;
-            if (forecasts.has(code)) continue;
-            const level = levels.get(code) || (releases.has(code) ? "released" : null);
-            const name = entry?.Area?.Name?.trim();
-            if (!level || !name) throw new Error("Unknown tsunami forecast area or kind");
-            const first = entry.FirstHeight;
-            const arrival = Date.parse(first?.ArrivalTime);
-            const condition = typeof first?.Condition === "string" ? first.Condition.trim() : "";
-            const firstWave = [condition, Number.isFinite(arrival) ? `${formatTime(first.ArrivalTime)} JST` : ""]
-                .filter(Boolean).join(" · ");
-            const areas = report.groups.get(level) || [];
-            areas.push({ name, firstWave, height: maximumHeight(entry.MaxHeight?.TsunamiHeight) });
-            report.groups.set(level, areas);
-        }
-        return report;
-    }
 
     function addMetric(list, name, value) {
         if (!value) return;
@@ -134,6 +73,7 @@
     }
 
     function render(unavailable = false) {
+        stale = unavailable;
         const report = snapshot?.report;
         const level = ["major", "warning", "advisory"].find(key => report?.groups.has(key));
         let title = "発表中の津波警報・注意報はありません";
@@ -158,10 +98,11 @@
         setLine("tsunami-checked-time", snapshot
             ? `最終取得 ${formatTime(snapshot.checkedAt, japaneseTimeWithSeconds)} JST` : "");
         renderRegions(unavailable && !level ? null : report);
+        renderRegisteredAlert();
     }
 
     function visible() {
-        return !suspended && !page.hidden && !document.hidden;
+        return !suspended && (!page.hidden || registered.length) && !document.hidden;
     }
 
     async function refresh() {
@@ -169,17 +110,7 @@
         window.clearTimeout(timer);
         loading = refreshButton.disabled = true;
         try {
-            const [rows, clear] = await Promise.all([json(`${base}list.json`), json(`${base}clearweb.json`)]);
-            const { bulletin, clearedAt } = latestBulletin(rows, clear);
-            if (snapshot?.report && (bulletin ? Date.parse(bulletin.rdt) : clearedAt) < Date.parse(snapshot.report.reportedAt)) {
-                throw new Error("Tsunami data precedes the last verified bulletin");
-            }
-            const revision = bulletin?.json;
-            let report = null;
-            if (revision) {
-                report = revision === snapshot?.revision ? snapshot.report : readReport(bulletin, await json(base + revision));
-            }
-            snapshot = { report, revision, checkedAt: new Date().toISOString() };
+            snapshot = await readSnapshot(snapshot, file => json(base + file));
             render();
         } catch {
             render(true);
@@ -189,37 +120,197 @@
         }
     }
 
-    function syncPage(fromNavigation) {
-        const showTsunami = window.location.hash === "#tsunami";
-        const showNews = window.location.hash === "#earthquake-news";
-        const showWeather = window.location.hash === "#weather";
-        const view = showWeather ? "weather" : showTsunami ? "tsunami" : showNews ? "earthquake-news" : "earthquake";
-        find("weather-page").hidden = !showWeather;
-        document.querySelector("main").dataset.view = view;
-        page.hidden = !showTsunami;
-        find("earthquake-news-page").hidden = !showNews;
-        find("earthquake-page").hidden = showTsunami || showNews || showWeather;
-        for (const id of ["earthquake", "earthquake-news", "tsunami", "weather"]) {
-            if (id === view) find(id + "-nav").setAttribute("aria-current", "page");
-            else find(id + "-nav").removeAttribute("aria-current");
-        }
-        if (fromNavigation) {
-            window.scrollTo(0, 0);
-            if (showTsunami) find("tsunami-title").focus({ preventScroll: true });
-            if (showNews) find("earthquake-news-title").focus({ preventScroll: true });
-            if (showWeather) find("weather-title").focus({ preventScroll: true });
-        }
-        window.clearTimeout(timer);
-        if (showTsunami) {
-            if (snapshot && Date.now() - Date.parse(snapshot.checkedAt) > CATALOG_POLL_MS) render(true);
-            void refresh();
+    const roles = ["メイン", "サブ1", "サブ2"];
+
+    function regionButton(label, action) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "region-link";
+        button.textContent = label;
+        button.disabled = saving;
+        button.addEventListener("click", action);
+        return button;
+    }
+
+    function renderRegionChoices() {
+        const filter = search.value.trim().normalize("NFKC");
+        const choices = regions.filter(item => [item.name, ...item.prefectures, ...item.cities]
+            .some(name => name.normalize("NFKC").includes(filter)));
+        choice.replaceChildren(...choices.map(item => {
+            const button = regionButton(item.name, () => {
+                const next = [...registered];
+                if (editing < 0) next.push(item);
+                else next[editing] = item;
+                void saveRegions(next);
+            });
+            const index = registered.indexOf(item);
+            button.disabled = saving || index >= 0;
+            const action = document.createElement("small");
+            action.textContent = index >= 0 ? roles[index] : editing < 0 ? "追加" : "選択";
+            button.append(action);
+            return button;
+        }));
+        if (!choices.length) choice.textContent = "該当する予報区がありません。";
+        choice.scrollTop = 0;
+    }
+
+    function renderRegistration() {
+        if (!loaded) return;
+        find("tsunami-registered").textContent = registered.length
+            ? registered.map((item, i) => roles[i] + "　" + item.name).join("\n") : "未登録";
+        const rows = registered.map((item, i) => {
+            const row = document.createElement("li");
+            const name = document.createElement("strong");
+            const role = document.createElement("small");
+            role.textContent = roles[i];
+            name.append(role, item.name);
+            row.append(name);
+            if (i > 0) row.append(regionButton("メインにする", () => {
+                const next = [...registered];
+                [next[0], next[i]] = [next[i], next[0]];
+                void saveRegions(next);
+            }));
+            row.append(regionButton("変更", () => editRegion(i)));
+            const remove = regionButton("解除", () => void saveRegions(registered.filter(entry => entry !== item)));
+            remove.classList.add("remove-region");
+            row.append(remove);
+            for (const button of row.querySelectorAll("button")) {
+                button.setAttribute("aria-label", item.name + "を" + button.textContent);
+            }
+            return row;
+        });
+        find("tsunami-region-current").replaceChildren(...rows);
+        find("region-picker").hidden = editing < 0 && registered.length >= 3;
+        find("region-cancel").hidden = editing < 0;
+        if (regionDialog.open && !find("region-picker").hidden) {
+            find("region-prompt").textContent = editing < 0 ? roles[registered.length] + "を追加" : roles[editing] + "を変更";
+            renderRegionChoices();
         }
     }
 
+    function editRegion(index) {
+        editing = index;
+        search.value = "";
+        find("region-error").hidden = true;
+        renderRegistration();
+        if (index >= 0) search.focus();
+    }
+
+    function updateRegistration(next) {
+        registered = next;
+        editRegion(-1);
+        renderRegisteredAlert();
+        window.clearTimeout(timer);
+        if (visible()) void refresh();
+    }
+
+    async function loadRegion() {
+        if (loadingRegions) return;
+        loadingRegions = true;
+        try {
+            const [entries, codes] = await Promise.all([json("/assets/tsunami-regions.json"), regionSettings.postMessage(null)]);
+            regions = entries;
+            loaded = true;
+            updateRegistration(codes.map(code => regions.find(item => item.code === code)).filter(Boolean));
+        } catch {
+            loaded = false;
+            find("region-picker").hidden = true;
+            find("tsunami-registered").textContent = "取得できませんでした";
+            setLine("region-error", "登録地域を読み込めませんでした。開き直してください。");
+        } finally {
+            loadingRegions = false;
+        }
+    }
+
+    async function saveRegions(next) {
+        if (saving || next.length > 3) return;
+        saving = true;
+        renderRegistration();
+        try {
+            const codes = await regionSettings.postMessage(next.map(item => item.code));
+            updateRegistration(codes.map(code => regions.find(item => item.code === code)));
+        } catch {
+            setLine("region-error", "登録地域を保存できませんでした。もう一度お試しください。");
+        } finally {
+            saving = false;
+            renderRegistration();
+        }
+    }
+
+    function currentAlerts() {
+        return forRegions(snapshot, registered.map(item => item.code));
+    }
+
+    function showAlert(alerts, demo = false) {
+        const alert = alerts[0];
+        const advisory = alert.level === "advisory";
+        shown = demo ? undefined : alerts.map(item => item.key);
+        alertDialog.dataset.tsunamiLevel = alert.level;
+        setLine("tsunami-alert-level", (demo ? "表示テスト · " : "") + labels.get(alert.level)
+            + (!demo && stale ? "（前回取得）" : ""));
+        setLine("tsunami-alert-heading", advisory ? "海から離れて！" : "すぐに避難！");
+        setLine("tsunami-alert-region", alerts.map(item => alerts.length > 1
+            ? item.name + "　" + labels.get(item.level) : item.name).join("\n"));
+        setLine("tsunami-alert-action", advisory ? "海にいる人はすぐに海から上がり、海岸から離れてください。"
+            : "海沿いや川沿いにいる人は、今すぐ高台や津波避難ビルへ避難してください。");
+        setLine("tsunami-alert-details", alerts.map(item => [
+            alerts.length > 1 ? item.name : "", item.firstWave, item.height,
+            item.reportedAt ? "気象庁発表 " + formatTime(item.reportedAt, japaneseDateTime) + " JST" : "",
+        ].filter(Boolean).join(" · ")).join("\n"));
+        find("tsunami-alert-link").hidden = demo;
+        if (regionDialog.open) regionDialog.close();
+        if (find("tab-dialog").open) find("tab-dialog").close();
+        if (!alertDialog.open) alertDialog.showModal();
+    }
+
+    function renderRegisteredAlert() {
+        const alerts = currentAlerts();
+        const keys = new Set(alerts.map(item => item.key));
+        for (const key of acknowledged) if (!keys.has(key)) acknowledged.delete(key);
+        banner.hidden = !alerts.length;
+        if (!alerts.length) {
+            if (shown && alertDialog.open) alertDialog.close();
+            shown = undefined;
+            return;
+        }
+        banner.dataset.tsunamiLevel = alerts[0].level;
+        banner.textContent = alerts.map(item => labels.get(item.level) + " · " + item.name).join("／")
+            + (stale ? "（前回取得）" : "");
+        if ((!stale && alerts.some(item => !acknowledged.has(item.key))) || (shown && alertDialog.open)) showAlert(alerts);
+    }
+
+    for (const button of document.querySelectorAll("[data-region-settings]")) button.addEventListener("click", () => {
+        regionDialog.showModal();
+        editRegion(-1);
+        if (!loaded) void loadRegion();
+    });
+    window.addEventListener("quake-regions-cleared", () => updateRegistration([]));
+    search.addEventListener("input", renderRegionChoices);
+    find("region-cancel").addEventListener("click", () => editRegion(-1));
+    find("tsunami-demo").addEventListener("click", () => {
+        const alerts = currentAlerts();
+        if (alerts.length) showAlert(alerts);
+        else showAlert([{ level: find("tsunami-demo-level").value, name: registered[0]?.name || "津波予報区の表示例" }], true);
+    });
+    banner.addEventListener("click", () => {
+        const alerts = currentAlerts();
+        if (alerts.length) showAlert(alerts);
+    });
+    find("tsunami-alert-link").addEventListener("click", () => alertDialog.close());
+    alertDialog.addEventListener("close", () => {
+        for (const key of shown || []) acknowledged.add(key);
+        shown = undefined;
+    });
+
     refreshButton.addEventListener("click", refresh);
-    window.addEventListener("hashchange", () => syncPage(true));
+    window.addEventListener("hashchange", () => {
+        window.clearTimeout(timer);
+        if (!visible()) return;
+        if (snapshot && Date.now() - Date.parse(snapshot.checkedAt) > CATALOG_POLL_MS) render(true);
+        void refresh();
+    });
     window.addEventListener("online", refresh);
-    window.addEventListener("offline", () => { if (!page.hidden) render(true); });
+    window.addEventListener("offline", () => { if (visible()) render(true); });
     document.addEventListener("visibilitychange", () => {
         if (document.hidden) window.clearTimeout(timer);
         else void refresh();
@@ -232,5 +323,6 @@
         suspended = false;
         void refresh();
     });
-    syncPage(false);
+    void loadRegion();
+    void refresh();
 })();

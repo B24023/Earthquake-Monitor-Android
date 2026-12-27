@@ -95,11 +95,7 @@
             time, source: "P2P地震情報", timeLabel: "発表" };
     }
 
-    async function fetchText(path) {
-        const response = await fetch(path, { cache: "no-store", signal: AbortSignal.timeout(12_000) });
-        if (!response.ok) throw new Error("HTTP " + response.status);
-        return response.text();
-    }
+    const fetchText = path => requestResource(path, "text");
 
     const sources = [
         { url: api + "latest.xml", interval: minute, parse: parseAtom, merge: true, label: "気象庁の新着" },
@@ -297,7 +293,10 @@
         limit += pageSize;
         render();
     });
-    refreshButton.addEventListener("click", refresh);
+    refreshButton.addEventListener("click", () => {
+        for (const source of sources) if (source.interval === minute) source.next = 0;
+        void refresh();
+    });
     window.addEventListener("hashchange", refresh);
     window.addEventListener("online", refresh);
     document.addEventListener("visibilitychange", refresh);

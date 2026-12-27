@@ -25,6 +25,7 @@ NEWS_REPORT = re.compile(r"[0-9]{14}_[0-9]+_(?:VXSE5[123]|VXSE6[12]|VYSE5[012])_
 NEWS_MAX_BYTES = 2 * 1024 * 1024
 TSUNAMI_REPORT = re.compile(r"[0-9]{14}_[0-9]{14}_VTSE41_[0-9]+\.json")
 ADVISORY_FOLLOWUP = re.compile(r"[0-9]{14}_[0-9]{14}_VYSE51_[0-9]+\.json")
+HOKKAIDO_FILE = re.compile(r"[0-9]{14}_[0-9]{14}_VYSE60_[0-9]+\.json")
 HOKKAIDO_ADVISORY = "北海道・三陸沖後発地震注意情報"
 NANKAI_ADVISORY = "南海トラフ地震臨時情報"
 NANKAI_FOLLOWUP = "南海トラフ地震関連解説情報"
@@ -106,6 +107,13 @@ def advisory_entries(rows):
         if row["ift"] == "取消":
             status = "取消"
         advisory = {"kind": kind, "title": name, "status": status, "reportedAt": row["rdt"]}
+        if kind == "hokkaido":
+            first = next((entry for _, _, entry in reports
+                          if entry.get("ttl") == HOKKAIDO_ADVISORY and entry.get("ift") == "発表"
+                          and entry.get("eid") == row.get("eid")), row)
+            advisory["issuedAt"] = first["rdt"]
+            if status != "取消" and HOKKAIDO_FILE.fullmatch(row.get("json") or ""):
+                advisory["followupRevision"] = row["json"]
         if status in ("巨大地震注意", "巨大地震警戒"):
             for followup_time, _, followup in reports:
                 if followup_time <= issued:
@@ -120,12 +128,13 @@ def advisory_entries(rows):
 
 def followup_headline(report):
     head = report["Head"]
-    if (report["Control"]["Status"] != "通常" or not head["Title"].startswith(NANKAI_FOLLOWUP)
+    if (report["Control"]["Status"] != "通常" or not (head["Title"].startswith(NANKAI_FOLLOWUP)
+            or head["Title"] == HOKKAIDO_ADVISORY)
             or head["InfoType"] == "取消"):
-        raise ValueError("Unexpected Nankai follow-up bulletin")
+        raise ValueError("Unexpected advisory bulletin")
     headline = head["Headline"]["Text"]
     if not isinstance(headline, str):
-        raise ValueError("Invalid Nankai follow-up headline")
+        raise ValueError("Invalid advisory headline")
     return {"headline": headline}
 
 
@@ -276,7 +285,7 @@ async def earthquake_observations(event_id: str, request: Request):
 
 @app.get("/api/advisory-followup/{revision}")
 async def get_advisory_followup(revision: str, request: Request):
-    if not ADVISORY_FOLLOWUP.fullmatch(revision):
+    if not (ADVISORY_FOLLOWUP.fullmatch(revision) or HOKKAIDO_FILE.fullmatch(revision)):
         raise HTTPException(404)
     feed = request.app.state.feed
     await feed.catalog()
@@ -309,6 +318,31 @@ async def earthquake_news(filename: str, request: Request):
         logger.warning("JMA earthquake news unavailable: %s", error)
         raise HTTPException(502, "気象庁の公開データを取得できません。") from error
     return Response(bytes(data), media_type="text/plain", headers={"Cache-Control": "no-store"})
+
+HAZARD_FILES = {
+    "warnings": "warning/data/r8/map.json",
+    "areas": "common/const/area.json",
+    "volcano": "volcano/data/warning.json",
+}
+
+
+@app.get("/api/hazards/{name}", response_class=Response)
+async def hazard(name: str, request: Request):
+    if request.url.query or name not in HAZARD_FILES:
+        raise HTTPException(404)
+    url = "https://www.jma.go.jp/bosai/" + HAZARD_FILES[name]
+    try:
+        async with request.app.state.feed.client.stream("GET", url) as upstream:
+            upstream.raise_for_status()
+            data = bytearray()
+            async for chunk in upstream.aiter_bytes():
+                if len(data) + len(chunk) > 12 * 1024 * 1024:
+                    raise HTTPException(502, "気象庁の公開データが大きすぎます。")
+                data.extend(chunk)
+    except httpx.HTTPError as error:
+        raise HTTPException(502, "気象庁の発表を取得できません。") from error
+    return Response(bytes(data), media_type="application/json", headers={"Cache-Control": "no-store"})
+
 
 @app.get("/api/weather", response_class=Response)
 async def weather(request: Request):

@@ -35,7 +35,7 @@ final class EarthquakeNotifications {
         return notifications.areNotificationsEnabled()
                 && notifications.getNotificationChannel(MONITOR_CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE
                 && (notifications.getNotificationChannel(WARNING_CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE
-                    || (TsunamiAlerts.get(context).region() != null && TsunamiAlerts.get(context).notificationsEnabled()));
+                    || (!TsunamiAlerts.get(context).codes().isEmpty() && TsunamiAlerts.get(context).notificationsEnabled()));
     }
 
     static Notification monitor(Context context, boolean connected) {

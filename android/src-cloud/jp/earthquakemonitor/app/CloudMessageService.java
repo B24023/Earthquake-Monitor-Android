@@ -70,8 +70,7 @@ public final class CloudMessageService extends FirebaseMessagingService {
         String channel;
         Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         if ("tsunami".equals(kind)) {
-            TsunamiRegions.Region region = TsunamiAlerts.get(this).region();
-            if (region == null || !region.code.equals(data.get("region"))) return;
+            if (!TsunamiAlerts.get(this).codes().contains(data.get("region"))) return;
             channel = "registered_tsunami";
             open.setAction(TsunamiAlerts.OPEN);
         } else if ("warning".equals(kind) || "observation".equals(kind)) {
